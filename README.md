@@ -165,6 +165,19 @@ tools.
   `$ _ - .` (a space, for instance) are not listed. `/GROUP` mounts are not implemented.
 - **Stability:** three stalls of the VAX seen during client write testing have not been explained.
 
+## Reporting a problem with `smbd`
+
+1. In `SYS$SYSDEVICE:[TCPIP$SMB]SMBD_AUX_RUN.COM` remove the `!` from `DEFINE/PROCESS SMBD_VERBOSE 1`. New connections then log one line
+   per request (command, status, counts) to `SMBD.LOG`. Put the `!` back afterwards: the logs grow fast.
+2. Repeat only the failing action, from one client. Note the time, the command and the exact error text.
+3. Copy the logs of that connection from `SYS$SYSDEVICE:[TCPIP$SMB.LOG]`: `SMBD.LOG` and `SMBD.ERR` (`DIRECTORY/DATE` shows which version).
+   Each connection makes its own versions and only the last 10 are kept, so copy them before you repeat the test. They can be read while
+   the connection is open.
+4. Attach the output of `PRODUCT SHOW PRODUCT SMB`, `TCPIP SHOW SERVICE SMBD /FULL`, `SHOW LOGICAL SMBD_*` and `SMBCTL SHOW SHARE`, and
+   what the client is (system, version, the command or program).
+5. Never attach `USERS.DAT`, `SHARES.DAT` or `SEED.HEX`: the user file holds password hashes. The logs can hold user and file names, so read
+   them before you send them.
+
 ## Reporting a problem with `SMBACP`
 
 A report that comes with a trace can be diagnosed; one without usually cannot. To make one:
