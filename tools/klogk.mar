@@ -1,0 +1,226 @@
+        .TITLE  KLOGK - kernel-mode log ring in nonpaged pool
+        .IDENT  /X01-000/
+
+;++
+; KLOGK - the kernel logger described in docs/smb-acp.md.
+;
+; A ring of fixed 32-byte records in one nonpaged pool block. Any kernel code (a driver FDT or start-I/O routine, the ACP shim,
+; a CMKRNL routine) appends a record with KLOG_PUT; the ring is read with SDA (EXAMINE addr;len) or copied out with KLOG_READ_K.
+;
+; The block header starts with the pool-block fields EXE$DEANONPAGED reads (size word at +8, type byte at +10, MSB clear), then:
+;       +12 magic 'KLOG'   +16 number of records   +20 index of the next slot   +24 next sequence number
+;       +28 lock (bit 0)   +32 times wrapped       header is 64 bytes, records follow
+; A record:  +0 tag  +4 sequence  +8 system time (quadword)  +16 d1  +20 d2  +24 d3  +28 d4
+;
+; KLOG_PUT (JSB):  R5 = ring address, R0 = tag, R1..R4 = d1..d4.  Preserves every register.  Callable at any IPL: it raises IPL to
+; 31, takes the bit lock (multiprocessor safe), appends and restores IPL. It touches only the ring (nonpaged pool), the system
+; time cell and the stack, so no page fault can happen at IPL 31 provided its own code page is resident: user-mode callers lock
+; KLOG_PUT_START..KLOG_PUT_END with KLOG_LOCK (a driver is already in nonpaged pool).
+;
+; CMKRNL entry points (call with $CMKRNL, argument list = count, args): KLOG_CREATE_K(nrec, @addr, @size), KLOG_PUT_K(ring, tag,
+; d1..d4), KLOG_READ_K(ring, buffer, length), KLOG_FREE_K(ring).  All check the magic first.
+;--
+
+        .LIBRARY        "SYS$LIBRARY:LIB"
+        $SSDEF
+        $DYNDEF
+        $CCBDEF
+        $UCBDEF
+
+KL_K_REC = 32
+KL_K_HDR = 64
+KL_W_SIZE = 8
+KL_B_TYPE = 10
+KL_L_MAGIC = 12
+KL_L_NREC = 16
+KL_L_HEAD = 20
+KL_L_SEQ = 24
+KL_L_LOCK = 28
+KL_L_WRAPS = 32
+KL_K_MAXREC = 2000                      ; 64 + 2000 * 32 = 64064 bytes: the size word is 16 bits
+
+        .GLOBL  KLOG_PUT, KLOG_LOCK, KLOG_CREATE_K, KLOG_PUT_K, KLOG_READ_K, KLOG_FREE_K, KLOG_UCB_K, KLOG_DD2_K, KLOG_WIND_K, KLOG_STS_K
+
+        .PSECT  KLOG_DATA, NOEXE, WRT, LONG
+
+KL_LOCK_RANGE:
+        .ADDRESS KLOG_PUT_START
+        .ADDRESS KLOG_PUT_END
+
+        .PSECT  KLOG_CODE, EXE, NOWRT, LONG
+
+        .PAGE
+        .SBTTL  KLOG_PUT, append one record
+
+KLOG_PUT_START:
+
+KLOG_PUT::
+        PUSHR   #^M<R6,R7>
+        DSBINT  ENVIRON=UNIPROCESSOR    ; IPL 31, old IPL on the stack (the bit lock below is the multiprocessor protection)
+10$:    BBSSI   #0, KL_L_LOCK(R5), 10$  ; spin until the lock is ours
+        MOVL    KL_L_HEAD(R5), R6       ; index of the slot to fill
+        MULL3   #KL_K_REC, R6, R7
+        ADDL2   R5, R7
+        ADDL2   #KL_K_HDR, R7           ; R7 = address of the record
+        MOVL    R0, (R7)+               ; tag
+        MOVL    KL_L_SEQ(R5), (R7)+     ; sequence number
+        MOVQ    G^EXE$GQ_SYSTIME, (R7)+ ; time
+        MOVL    R1, (R7)+
+        MOVL    R2, (R7)+
+        MOVL    R3, (R7)+
+        MOVL    R4, (R7)+
+        INCL    KL_L_SEQ(R5)
+        INCL    R6                      ; next slot, wrapping
+        CMPL    R6, KL_L_NREC(R5)
+        BLSSU   20$
+        CLRL    R6
+        INCL    KL_L_WRAPS(R5)
+20$:    MOVL    R6, KL_L_HEAD(R5)
+        BBCCI   #0, KL_L_LOCK(R5), 30$  ; release the lock
+30$:    ENBINT                          ; back to the caller's IPL
+        POPR    #^M<R6,R7>
+        RSB
+
+KLOG_PUT_END:
+
+        .PAGE
+        .SBTTL  KLOG_LOCK, lock KLOG_PUT in the working set (user mode, CALLS)
+
+        .ENTRY  KLOG_LOCK, ^M<>
+        $LKWSET_S INADR=KL_LOCK_RANGE
+        RET
+
+        .PAGE
+        .SBTTL  KLOG_CREATE_K, allocate and initialise a ring (kernel mode, via $CMKRNL)
+
+;       4(AP) number of records   8(AP) address of a longword for the ring address   12(AP) address of a longword for the pool block size
+
+        .ENTRY  KLOG_CREATE_K, ^M<R2,R3,R4,R5,R6,R7,R8,R9>
+
+        MOVL    4(AP), R6               ; R6 = number of records
+        BLEQ    90$
+        CMPL    R6, #KL_K_MAXREC
+        BGTRU   90$
+        MULL3   #KL_K_REC, R6, R1
+        ADDL2   #KL_K_HDR, R1           ; R1 = bytes needed
+        JSB     G^EXE$ALONONPAGED       ; R0 status, R1 allocated size, R2 address
+        BLBC    R0, 95$
+        MOVL    R2, R8                  ; R8 = block address
+        MOVL    R1, R9                  ; R9 = allocated size
+        MOVC5   #0, (R8), #0, R9, (R8)  ; the pool block header is not initialised: clear everything (destroys R0-R5)
+        MOVW    R9, KL_W_SIZE(R8)       ; EXE$DEANONPAGED takes the size and type from the block
+        MOVB    #DYN$C_MISC, KL_B_TYPE(R8)
+        MOVL    #^A/KLOG/, KL_L_MAGIC(R8)
+        MOVL    R6, KL_L_NREC(R8)
+        MOVL    R8, @8(AP)
+        MOVL    R9, @12(AP)
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+90$:    MOVZWL  #SS$_BADPARAM, R0
+95$:    RET
+
+        .PAGE
+        .SBTTL  KLOG_PUT_K, KLOG_READ_K, KLOG_FREE_K
+
+;       4(AP) ring   8(AP) tag   12(AP) d1   16(AP) d2   20(AP) d3   24(AP) d4
+
+        .ENTRY  KLOG_PUT_K, ^M<R2,R3,R4,R5>
+        MOVL    4(AP), R5
+        CMPL    KL_L_MAGIC(R5), #^A/KLOG/
+        BNEQ    90$
+        MOVL    8(AP), R0
+        MOVL    12(AP), R1
+        MOVL    16(AP), R2
+        MOVL    20(AP), R3
+        MOVL    24(AP), R4
+        JSB     KLOG_PUT
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+90$:    MOVZWL  #SS$_BADPARAM, R0
+        RET
+
+;       4(AP) ring   8(AP) user buffer   12(AP) length (at most the pool block size)
+
+        .ENTRY  KLOG_READ_K, ^M<R2,R3,R4,R5>
+        MOVL    4(AP), R5
+        CMPL    KL_L_MAGIC(R5), #^A/KLOG/
+        BNEQ    90$
+        MOVL    12(AP), R1
+        MOVZWL  KL_W_SIZE(R5), R2
+        CMPL    R1, R2
+        BGTRU   90$
+        MOVC3   R1, (R5), @8(AP)        ; (the buffer is the caller's own, writable)
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+90$:    MOVZWL  #SS$_BADPARAM, R0
+        RET
+
+;       4(AP) ring
+
+        .ENTRY  KLOG_FREE_K, ^M<R2,R3,R4,R5>
+        MOVL    4(AP), R5
+        CMPL    KL_L_MAGIC(R5), #^A/KLOG/
+        BNEQ    90$
+        CLRL    KL_L_MAGIC(R5)          ; no further use of this block
+        MOVL    R5, R0
+        JSB     G^EXE$DEANONPAGED       ; size and type come from the block header; IPL is 0 here
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+90$:    MOVZWL  #SS$_BADPARAM, R0
+        RET
+
+        .PAGE
+        .SBTTL  KLOG_UCB_K, KLOG_DD2_K: attach a ring to a device unit
+
+;       4(AP) channel (assigned by the caller)   8(AP) address of a longword for the UCB address
+
+        .ENTRY  KLOG_UCB_K, ^M<R2,R3,R4,R5>
+        MOVZWL  4(AP), R0
+        JSB     G^IOC$VERIFYCHAN        ; R0 status, R1 = CCB (R0-R3 destroyed); checks the channel is accessible to the caller
+        BLBC    R0, 90$
+        MOVL    CCB$L_UCB(R1), @8(AP)
+        MOVZWL  #SS$_NORMAL, R0
+90$:    RET
+
+;       4(AP) UCB address (from KLOG_UCB_K)   8(AP) mode: 0 read, 1 write   12(AP) value to store (mode 1)
+;       16(AP) address of a longword that receives the previous UCB$L_DEVDEPND2
+
+        .ENTRY  KLOG_DD2_K, ^M<R2,R3,R4,R5>
+        MOVL    4(AP), R5
+        MOVL    UCB$L_DEVDEPND2(R5), @16(AP)
+        TSTL    8(AP)
+        BEQL    10$
+        MOVL    12(AP), UCB$L_DEVDEPND2(R5)
+10$:    MOVZWL  #SS$_NORMAL, R0
+        RET
+
+;       4(AP) channel   8(AP) mode: 0 read, 1 write   12(AP) value to store in CCB$L_WIND (mode 1)
+;       16(AP) address of two longwords: the previous CCB$L_WIND, then the CCB$W_IOC (zero-extended)
+
+        .ENTRY  KLOG_WIND_K, ^M<R2,R3,R4,R5>
+        MOVZWL  4(AP), R0
+        JSB     G^IOC$VERIFYCHAN        ; R1 = CCB
+        BLBC    R0, 90$
+        MOVL    16(AP), R2
+        MOVL    CCB$L_WIND(R1), (R2)
+        MOVZWL  CCB$W_IOC(R1), 4(R2)
+        TSTL    8(AP)
+        BEQL    10$
+        MOVL    12(AP), CCB$L_WIND(R1)
+10$:    MOVZWL  #SS$_NORMAL, R0
+90$:    RET
+
+;       4(AP) UCB address   8(AP) bits to clear in UCB$L_STS   12(AP) bits to set   16(AP) address of a longword for the previous UCB$L_STS
+;       Rescue use only (a failed mount can leave UCB$V_MOUNTING set).
+
+        .ENTRY  KLOG_STS_K, ^M<R2,R3,R4,R5>
+        MOVL    4(AP), R5
+        DSBINT  ENVIRON=UNIPROCESSOR
+        MOVL    UCB$L_STS(R5), @16(AP)
+        BICL2   8(AP), UCB$L_STS(R5)
+        BISL2   12(AP), UCB$L_STS(R5)
+        ENBINT
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+
+        .END

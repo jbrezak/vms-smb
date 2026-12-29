@@ -1,0 +1,1005 @@
+        .TITLE  SMBACP - SMBPROBE ACP (docs/smb-acp.md E3)
+        .IDENT  \X01-000\
+
+;++
+; SMBACP -- the E3 probe ACP for SMA0:. It runs as a detached process created by SMBMOUNT, and does all its work in kernel mode (as the DECUS ZF
+; example does): it finds its AQB, clears AQB$V_CREATING, then loops: remove an IRP from the AQB queue (AQB$L_ACPQFL), log it, complete it, hibernate.
+;
+;   * IO$_MOUNT           accepted (our AQB type and class), sets DEV$M_MNT
+;   * IO$_ACPCONTROL      the dismount request of SMBDISMOUNT, accepted
+;   * everything else     the IRP and, for the file functions, the whole AIB (every ABD: index, count, userva, first bytes; the text of the FIB and
+;                         the name) are written to the kernel log ring (UCB$L_DEVDEPND2) and the request is failed with SS$_NOSUCHFILE.
+; The goal is to see exactly what RMS and DCL send for DIRECTORY, TYPE, COPY... to a device with our driver. Nothing here talks to a network.
+; No $QIO is issued from kernel mode (that crashed the machine in the ZF experiment, docs/smb-acp.md).
+;
+; Register conventions: R3 = IRP, R5 = UCB, R6 = AQB.
+;--
+
+        .LIBRARY \SYS$LIBRARY:LIB\
+
+        $ABDDEF
+        $AIBDEF
+        $AQBDEF
+        $DEVDEF
+        $DYNDEF
+        $FCBDEF
+        $WCBDEF
+        $IODEF
+        $IPLDEF
+        $IRPDEF
+        $JIBDEF
+        $FIBDEF
+        $PCBDEF
+        $PSLDEF
+        $SSDEF
+        $UCBDEF
+        $VCBDEF
+
+SM_K_ACPTYPE = AQB$K_F11V2                      ; the type DEC's NFS client declares
+SM_K_ACPCLASS = 229                             ; our class (private)
+
+SM_K_STATUS = ^X5301                                    ; control codes in FIB$W_CNTRLFUNC of IO$_MODIFY (src/lib/smctl.h)
+SM_K_MOUNTS = ^X5302
+SM_K_MOUNT = ^X5303
+SM_Q_SIZE = 216                                         ; the mount block and the reply record: smctl.h
+SM_R_SIZE = 218
+
+SM_USERMODE = 1                                         ; 1: the image's main program is C (smbacpc.c) and this module is its kernel-mode shim;
+                                                        ; 0: the all-kernel-mode ACP of the early probe (ACP_MAIN, ACP_LOOP)
+AR_IRP = 0                                              ; struct acpreq (src/acp/smacp.h): the request as the user-mode ACP sees it
+AR_FUNC = 4
+AR_STS = 6
+AR_ND = 8
+AR_FLAGS = 10
+AR_PID = 12
+AR_UNIT = 16
+AR_IOST1 = 20
+AR_IOST2 = 24
+AR_WIND = 28                                            ; IRP$L_WIND of the request (the window of the open file)
+AR_DESC = 32                                            ; 32 descriptors of 8 bytes: count (word), data offset (word), mode (byte), flags (byte), pad (word)
+AR_NDESC = 32
+AR_DATA = 288                                           ; the texts, each at a longword offset
+AR_DSIZE = 3072
+
+SM_PARK = 0                                             ; 1 = park the MFD lookup 45 s (debug build), 0 = normal
+
+        .PSECT  SM_DATA, NOEXE, WRT, LONG
+
+MOUNT_UCB:       .LONG   0                       ; the unit this ACP serves (one AQB, one volume), saved at IO$_MOUNT
+AQB_ADDR:
+        .BLKL   1                               ; address of our AQB
+REQ_COUNT:
+        .LONG   0                               ; ACP-QIO requests handled
+ID_FLAGS:
+        .LONG   0                               ; SM_F_CONFIGURED = 1: a mount identity was given (SM_K_MOUNT)
+ID_REC:
+        .BLKB   SM_Q_SIZE                       ; the mount identity as received (version, flags, lengths, UNC, user, NT hash)
+        .ALIGN  LONG
+REC_BUF:
+        .BLKB   SM_R_SIZE                       ; the reply record under construction
+
+CODE_LOCK_RANGE:                                ; code that runs at raised IPL, locked in the working set
+        .ADDRESS DISMOUNT_CHECK
+        .ADDRESS DISMOUNT_CHECK_END
+
+        .PSECT  SM_CODE, EXE, NOWRT, LONG
+
+        .PAGE
+        .SBTTL  ACP_MAIN, BEGIN
+
+
+
+        .PAGE
+        .SBTTL  The shim for the user-mode ACP: ACP_ATTACH_K, ACP_FETCH_K, ACP_COMPLETE_K, ACP_DONE_K
+
+;       The C main (smbacpc.c) runs in user mode and calls these through $CMKRNL (one argument: the address of its struct acpreq, or none).
+;       Mount and dismount requests are still answered here, in kernel mode (they only touch the UCB/VCB/AQB); every other request is
+;       copied out for C and posted later by ACP_COMPLETE_K, however much later (the IRP stays queued nowhere: C holds its address).
+
+        .GLOBL  ACP_ATTACH_K, ACP_FETCH_K, ACP_COMPLETE_K, ACP_DONE_K, ACP_SETSIZE_K, ACP_SETDEV_K, ACP_NEWWIN_K, ACP_FREEWIN_K, ACP_COPYOUT_K, ACP_COPYIN_K
+        .ENTRY  ACP_ATTACH_K, ^M<R2,R3,R4,R5,R6,R7>
+        MOVL    G^CTL$GL_PCB, R4
+        MOVL    PCB$L_PID(R4), R4                       ; our internal PID
+        CALLS   #0, LOCKR_IODB
+        MOVAL   G^IOC$GL_AQBLIST, R1
+        MOVL    (R1), R6
+        BEQL    20$
+10$:    CMPL    R4, AQB$L_ACPPID(R6)
+        BEQL    30$
+        MOVL    AQB$L_LINK(R6), R6
+        BNEQ    10$
+20$:    CALLS   #0, UNLOCK_IODB
+        MOVL    #SS$_NOAQB, R0
+        RET
+30$:    CALLS   #0, UNLOCK_IODB
+        MOVL    R6, AQB_ADDR
+        BBSC    #AQB$V_CREATING, AQB$B_STATUS(R6), 40$  ; tells the mount tool we run
+        MOVZWL  #SS$_WRONGACP, R0
+        RET
+40$:    $LKWSET_S INADR=CODE_LOCK_RANGE
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+
+;       4(AP) = struct acpreq. R0 = 1 if a request was delivered, 0 if the queue is empty.
+
+        .ENTRY  ACP_FETCH_K, ^M<R2,R3,R4,R5,R6,R7,R8,R9,R10,R11>
+        MOVL    AQB_ADDR, R6
+10$:    REMQHI  AQB$L_ACPQFL(R6), R3                    ; next IRP (V set: queue empty)
+        BVC     11$
+        CLRL    R0
+        RET
+11$:    CMPB    IRP$B_TYPE(R3), #DYN$C_IRP
+        BNEQ    10$                                     ; not an IRP: ignore it
+        EXTZV   S^#IO$V_FCODE, S^#IO$S_FCODE, IRP$W_FUNC(R3), R0
+        CMPL    R0, #IO$_MOUNT
+        BEQL    12$
+        CMPL    R0, #IO$_ACPCONTROL
+        BNEQ    20$
+12$:    PUSHL   R3                                      ; mount and dismount: answered here
+        CALLS   #1, PROCESS_IRP
+        BRB     10$
+20$:    INCL    REQ_COUNT
+        MOVL    4(AP), R9                               ; the user's struct
+        MOVL    R3, AR_IRP(R9)
+        MOVW    IRP$W_FUNC(R3), AR_FUNC(R9)
+        MOVW    IRP$W_STS(R3), AR_STS(R9)
+        MOVL    IRP$L_PID(R3), AR_PID(R9)
+        MOVL    IRP$L_UCB(R3), R5
+        MOVW    UCB$W_UNIT(R5), AR_UNIT(R9)
+        CLRW    AR_ND(R9)
+        CLRW    AR_FLAGS(R9)
+        CLRL    AR_IOST1(R9)
+        CLRL    AR_IOST2(R9)
+        MOVL    IRP$L_WIND(R3), AR_WIND(R9)
+        PUSHL   R3
+        MOVC5   #0, (SP), #0, #<AR_NDESC*8>, AR_DESC(R9)        ; zero the descriptor table (destroys R0-R5; the source is the stack, length 0)
+        POPL    R3
+        MOVL    IRP$L_UCB(R3), R5
+        LOGD    #^A/FET_/, R3, IRP$W_FUNC(R3), IRP$W_STS(R3), REQ_COUNT
+        BBS     #IRP$V_COMPLX, IRP$W_STS(R3), 16$
+        MOVL    R3, R7                                  ; not an AIB request (a transfer, a window turn): the first 96 bytes of the IRP go to AR_DATA, AR_FLAGS = 1
+        MOVC3   #96, (R7), AR_DATA(R9)                  ; (destroys R0-R5)
+        MOVW    #1, AR_FLAGS(R9)
+        BRW     90$
+16$:    MOVL    IRP$L_SVAPTE(R3), R7
+        CMPB    AIB$B_TYPE(R7), #DYN$C_BUFIO
+        BNEQ_W  90$
+        MOVL    AIB$L_DESCRIPT(R7), R8
+        MOVZWL  IRP$W_BCNT(R3), R10                     ; descriptors in the AIB
+        CMPL    R10, #AR_NDESC
+        BLEQU   21$
+        MOVL    #AR_NDESC, R10
+21$:    MOVW    R10, AR_ND(R9)
+        CLRL    R11                                     ; data offset
+        CLRL    R4                                      ; index
+30$:    CMPL    R4, R10
+        BGEQU   90$
+        MOVAQ   (R8)[R4], R1                            ; this descriptor
+        MOVZWL  2(R1), R2                               ; count
+        MOVZWL  (R1), R0
+        ADDL2   R0, R1
+        INCL    R1                                      ; its text
+        MOVAQ   AR_DESC(R9)[R4], R0                     ; AR_DESC + 8 * index
+        MOVW    R2, (R0)                                ; count
+        MOVB    -1(R1), 4(R0)                           ; the access-mode byte before the text
+        TSTL    R2
+        BEQL    35$
+        ADDL3   R11, R2, R0
+        CMPL    R0, #AR_DSIZE
+        BLEQU   32$
+        BRW     80$                                     ; the request does not fit the user's buffer
+32$:    MOVAQ   AR_DESC(R9)[R4], R0
+        MOVW    R11, 2(R0)                              ; data offset
+        PUSHL   R4
+        PUSHL   R3
+        MOVAB   AR_DATA(R9)[R11], R0                    ; destination
+        MOVC3   R2, (R1), (R0)
+        POPL    R3
+        POPL    R4
+        MOVL    IRP$L_UCB(R3), R5
+        MOVAQ   AR_DESC(R9)[R4], R0
+        MOVZWL  (R0), R2
+        ADDL2   R2, R11
+        ADDL2   #3, R11
+        BICL2   #3, R11                                 ; the next text starts on a longword
+35$:    INCL    R4
+        BRW     30$
+80$:    MOVL    #SS$_BUFFEROVF, IRP$L_IOST1(R3)         ; too big for the user buffer: fail it here
+        PUSHL   R3
+        CALLS   #1, POST_BAD_IRP
+        BRW     10$
+90$:    MOVL    #1, R0
+        RET
+
+;       4(AP) = struct acpreq with AR_IRP, AR_IOST1 and the texts to hand back (all of them are copied: the input ones come back unchanged).
+
+        .ENTRY  ACP_COMPLETE_K, ^M<R2,R3,R4,R5,R6,R7,R8,R9,R10,R11>
+        MOVL    AQB_ADDR, R6
+        MOVL    4(AP), R9
+        MOVL    AR_IRP(R9), R3
+        MOVL    IRP$L_UCB(R3), R5
+        BBC_W   #IRP$V_COMPLX, IRP$W_STS(R3), 90$
+        MOVL    IRP$L_SVAPTE(R3), R7
+        CMPB    AIB$B_TYPE(R7), #DYN$C_BUFIO
+        BNEQ_W  90$
+        MOVL    AIB$L_DESCRIPT(R7), R8
+        MOVZWL  AR_ND(R9), R10
+        CLRL    R4
+30$:    CMPL    R4, R10
+        BGEQU   90$
+        MOVAQ   (R8)[R4], R1
+        MOVZWL  2(R1), R2                               ; the AIB's count (the user's copy cannot grow it)
+        MOVZWL  (R1), R0
+        ADDL2   R0, R1
+        INCL    R1                                      ; the text in the AIB
+        TSTL    R2
+        BEQL    35$
+        MOVAQ   AR_DESC(R9)[R4], R0
+        BBC     #1, 5(R0), 33$                          ; flags bit 1: the ACP says nothing of this descriptor goes back (the caller's own FID in the FIB of an open by FID...)
+        MOVAQ   (R8)[R4], R2
+        CLRW    2(R2)
+        BRB     35$
+33$:    CMPL    R4, #2
+        BNEQ    36$                                     ; the name (descriptor 2) is an input the ACP never changes: nothing goes back (COPY's buffer for it is not
+        MOVAQ   (R8)[R4], R2                            ; writable in the copy-back's mode: SS$_ACCVIO)
+        CLRW    2(R2)
+        BRB     35$
+36$:    CMPL    R4, #5
+        BLSSU   34$
+        BBS     #0, 5(R0), 34$                          ; an attribute the ACP did not fill (an input of RMS): nothing goes back
+        MOVAQ   (R8)[R4], R2
+        CLRW    2(R2)                                   ; (the AIB's count 0: the executive's copy-back skips it)
+        BRB     35$
+34$:    MOVZWL  2(R0), R11                              ; its offset in the user's data
+        PUSHL   R4
+        PUSHL   R3
+        MOVAB   AR_DATA(R9)[R11], R0
+        MOVC3   R2, (R0), (R1)
+        POPL    R3
+        POPL    R4
+        MOVL    IRP$L_UCB(R3), R5
+35$:    INCL    R4
+        BRW     30$
+90$:    BBC     #2, AR_FLAGS(R9), 93$                   ; SA_F_CREDIT: an open that gave no window (a directory, an attribute read): the executive took one count of
+        MOVL    IRP$L_PID(R3), R0                       ; the requester's open file quota (JIB$W_FILCNT) for it and nothing will close it, so give it back here
+        MOVZWL  R0, R1
+        SETIPL  #IPL$_IOLOCK8, ENVIRON=UNIPROCESSOR     ; the process cannot be deleted under us
+        MOVL    G^SCH$GL_PCBVEC, R2
+        MOVL    (R2)[R1], R2
+        BEQL    92$
+        CMPL    PCB$L_PID(R2), R0                       ; still the same process
+        BNEQ    92$
+        MOVL    PCB$L_JIB(R2), R2
+        BEQL    92$
+        ADAWI   #1, JIB$W_FILCNT(R2)
+92$:    SETIPL  #IPL$_ASTDEL, ENVIRON=UNIPROCESSOR
+93$:    MOVL    AR_IOST1(R9), IRP$L_IOST1(R3)
+        PUSHL   R3
+        CALLS   #1, POST_BAD_IRP                        ; (sets IRP$V_FUNC for AIB requests and posts, whatever the status)
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+
+;       ACP_SETSIZE_K(total_blocks, free_blocks): what SHOW DEVICE shows (UCB$L_MAXBLOCK "Total blocks", VCB$L_FREE "Free blocks"), in 512-byte
+;       blocks, from the server's file system size information. The I/O database mutex excludes DISMOUNT_CHECK, which frees the VCB.
+
+        .ENTRY  ACP_SETSIZE_K, ^M<R5>
+        MOVL    MOUNT_UCB, R5
+        BEQL    90$
+        CALLS   #0, LOCK_IODB
+        MOVL    UCB$L_VCB(R5), R0
+        BEQL    80$                                     ; dismounted meanwhile
+        MOVL    8(AP), VCB$L_FREE(R0)
+        MOVL    4(AP), UCB$L_MAXBLOCK(R5)
+80$:    CALLS   #0, UNLOCK_IODB
+90$:    MOVL    #SS$_NORMAL, R0
+        RET
+
+;       ACP_NEWWIN_K(fid_num, fid_seq, blocks, pid, &window): an open file (docs/smb-acp.md): the FCB of the file (found by FID in the VCB's FCB queue, else
+;       made and queued there), a window (WCB) that maps nothing (NMAP 0: every transfer is a window turn that reaches this ACP) in the FCB's window list, the
+;       volume's transaction count one up (an open file keeps the stock DISMOUNT away). Returns the WCB address through the pointer. Under the I/O database mutex
+;       and at IPL 8 for the queue operations, as DISMNTSHR does for the mount list.
+
+        .ENTRY  ACP_NEWWIN_K, ^M<R2,R3,R4,R5,R6,R7,R8>
+        MOVL    MOUNT_UCB, R5
+        BNEQ    5$
+        BRW     95$
+5$:     CALLS   #0, LOCK_IODB
+        MOVL    UCB$L_VCB(R5), R4
+        BNEQ    6$
+        BRW     90$
+6$:     MOVL    VCB$L_FCBFL(R4), R6                     ; is the file already open (an FCB with this FID)?
+10$:    CMPL    R6, R4
+        BEQL    20$
+        CMPW    FCB$W_FID_NUM(R6), 4(AP)
+        BEQL    40$
+        MOVL    (R6), R6
+        BRB     10$
+20$:    MOVL    #FCB$K_LENGTH, R1
+        JSB     G^EXE$ALONONPAGED                       ; R0 status, R1 size, R2 address
+        BLBS    R0, 22$
+        BRW     90$
+22$:    MOVL    R2, R6
+        MOVL    R1, R7
+        MOVC5   #0, (R6), #0, R7, (R6)                  ; zero it (destroys R0-R5)
+        MOVL    MOUNT_UCB, R5
+        MOVL    UCB$L_VCB(R5), R4
+        MOVW    R7, FCB$W_SIZE(R6)
+        MOVB    #DYN$C_FCB, FCB$B_TYPE(R6)
+        MOVAL   FCB$L_WLFL(R6), R0                      ; the window list is an empty queue
+        MOVL    R0, FCB$L_WLFL(R6)
+        MOVL    R0, FCB$L_WLBL(R6)
+        MOVW    4(AP), FCB$W_FID_NUM(R6)
+        MOVW    8(AP), FCB$W_FID_SEQ(R6)
+        MOVL    12(AP), FCB$L_FILESIZE(R6)
+        MOVL    12(AP), FCB$L_EFBLK(R6)
+        MOVL    R6, FCB$L_PRIMFCB(R6)
+        MOVL    VCB$L_RVT(R4), R0
+        MOVW    #1, FCB$W_VERSIONS(R6)
+        SETIPL  #IPL$_IOLOCK8, ENVIRON=UNIPROCESSOR
+        INSQUE  (R6), @VCB$L_FCBBL(R4)                  ; at the tail of the volume's FCB queue
+        SETIPL  #IPL$_ASTDEL, ENVIRON=UNIPROCESSOR
+40$:    MOVL    #WCB$S_WCBDEF, R1                       ; the window: the base block (48 bytes) and the two map pointers
+        JSB     G^EXE$ALONONPAGED
+        BLBS    R0, 42$
+        BRW     90$
+42$:    MOVL    R2, R8
+        MOVL    R1, R7
+        MOVC5   #0, (R8), #0, R7, (R8)
+        MOVL    MOUNT_UCB, R5
+        MOVL    UCB$L_VCB(R5), R4
+        MOVW    R7, WCB$W_SIZE(R8)
+        MOVB    #DYN$C_WCB, WCB$B_TYPE(R8)
+        MOVB    24(AP), WCB$B_ACCESS(R8)                ; WCB$M_READ (1), plus WCB$M_WRITE (2) for a file open for write (not NOTFCP: the window belongs to a file ACP)
+        MOVL    16(AP), WCB$L_PID(R8)
+        MOVW    #1, WCB$W_REFCNT(R8)
+        MOVL    R5, WCB$L_ORGUCB(R8)
+        CLRW    WCB$W_NMAP(R8)                          ; maps nothing
+        MOVL    R6, WCB$L_FCB(R8)
+        MOVL    VCB$L_RVT(R4), WCB$L_RVT(R8)
+        MOVL    #1, WCB$L_STVBN(R8)
+        SETIPL  #IPL$_IOLOCK8, ENVIRON=UNIPROCESSOR
+        INSQUE  (R8), @FCB$L_WLBL(R6)                   ; into the file's window list
+        SETIPL  #IPL$_ASTDEL, ENVIRON=UNIPROCESSOR
+        INCW    FCB$W_ACNT(R6)
+        INCW    FCB$W_REFCNT(R6)
+        BBC     #1, 24(AP), 43$
+        INCW    FCB$W_WCNT(R6)                          ; one more writer
+43$:    ADAWI   #1, VCB$W_TRANS(R4)                     ; an open file is a transaction until it is closed
+        MOVL    20(AP), R0
+        MOVL    R8, (R0)
+        CALLS   #0, UNLOCK_IODB
+        MOVL    #SS$_NORMAL, R0
+        RET
+90$:    CALLS   #0, UNLOCK_IODB
+95$:    MOVL    #SS$_INSFMEM, R0
+        RET
+
+;       ACP_FREEWIN_K(window): the window of an open file is released: out of the FCB's window list, freed; the FCB too when it was the last window; the volume's
+;       transaction count down. A value that is not a window of this volume (0, 1, a directory's) is ignored: returns 0 then, 1 when a window was freed.
+
+        .ENTRY  ACP_FREEWIN_K, ^M<R2,R3,R4,R5,R6,R7>
+        MOVL    4(AP), R7
+        CMPL    R7, #^X80000000
+        BLSSU   95$                                     ; not in system space
+        MOVL    MOUNT_UCB, R5
+        BEQL    95$
+        CALLS   #0, LOCK_IODB
+        MOVL    UCB$L_VCB(R5), R4
+        BEQL    90$
+        CMPB    WCB$B_TYPE(R7), #DYN$C_WCB
+        BNEQ    90$
+        MOVL    WCB$L_FCB(R7), R6
+        SETIPL  #IPL$_IOLOCK8, ENVIRON=UNIPROCESSOR
+        REMQUE  (R7), R0                                ; out of the file's window list
+        DECW    FCB$W_ACNT(R6)
+        DECW    FCB$W_REFCNT(R6)
+        BBC     #1, WCB$B_ACCESS(R7), 45$
+        DECW    FCB$W_WCNT(R6)                          ; a writer less
+45$:    MOVAL   FCB$L_WLFL(R6), R0
+        CMPL    FCB$L_WLFL(R6), R0                      ; no window left: the FCB goes too
+        BNEQ    50$
+        REMQUE  (R6), R0
+        SETIPL  #IPL$_ASTDEL, ENVIRON=UNIPROCESSOR
+        MOVL    R6, R0
+        MOVZWL  FCB$W_SIZE(R6), R1
+        JSB     G^EXE$DEANONPAGED
+        BRB     60$
+50$:    SETIPL  #IPL$_ASTDEL, ENVIRON=UNIPROCESSOR
+60$:    MOVL    R7, R0
+        MOVZWL  WCB$W_SIZE(R7), R1
+        JSB     G^EXE$DEANONPAGED
+        ADAWI   #-1, VCB$W_TRANS(R4)
+        CALLS   #0, UNLOCK_IODB
+        MOVL    #1, R0
+        RET
+90$:    CALLS   #0, UNLOCK_IODB
+95$:    CLRL    R0
+        RET
+
+;       ACP_COPYOUT_K(irp, buffer, length): the data of a read goes into the caller's buffer: the caller's pages are described by the IRP (IRP$L_SVAPTE, IRP$W_BOFF);
+;       IOC$MOVTOUSER maps them one at a time through the system page the driver owns (DPT$M_SVP: UCB$L_SVPN) and moves from a nonpaged copy (it runs at
+;       IPL 8, where the ACP's own pages could fault). 4096 bytes at a time, IOC$MOVTOUSER first, IOC$MOVTOUSER2 for the rest. R0 = status.
+
+        .ENTRY  ACP_COPYOUT_K, ^M<R2,R3,R4,R5,R6,R7,R8,R9,R10,R11>
+        MOVL    4(AP), R10                              ; the IRP (R10, R11: MOVC3 destroys R0-R5)
+        MOVL    IRP$L_UCB(R10), R5
+        TSTL    UCB$L_SVPN(R5)
+        BNEQ    5$
+        MOVZWL  #SS$_BADPARAM, R0                       ; the driver has no system page (loaded without DPT$M_SVP)
+        RET
+5$:     MOVL    8(AP), R7                               ; source (the ACP's buffer)
+        MOVL    12(AP), R6                              ; bytes left
+        MOVL    #4096+16, R1                            ; a 16 byte header (EXE$DEANONPAGED takes the size from the block's own header: type at +10, size at +8) and 4096 bytes of data
+        JSB     G^EXE$ALONONPAGED
+        BLBS    R0, 6$
+        MOVZWL  #SS$_INSFMEM, R0
+        RET
+6$:     MOVL    R2, R10                                 ; the block
+        MOVW    R1, 8(R10)
+        MOVB    #DYN$C_MISC, 10(R10)
+        MOVAB   16(R10), R8                             ; the nonpaged copy buffer (data)
+        MOVL    4(AP), R10                              ; the IRP
+        PUSHL   R2                                      ; (the block, for the deallocation)
+        MOVL    IRP$L_UCB(R10), R5
+        MOVL    IRP$L_SVAPTE(R10), UCB$L_SVAPTE(R5)
+        MOVZWL  IRP$W_BOFF(R10), R0
+        MOVW    R0, UCB$W_BOFF(R5)
+        CLRL    R9                                      ; 0: the first chunk (IOC$MOVTOUSER); else the next user address (IOC$MOVTOUSER2)
+10$:    TSTL    R6
+        BEQL    40$
+        MOVL    #4096, R11
+        CMPL    R6, R11
+        BGEQU   12$
+        MOVL    R6, R11
+12$:    MOVC3   R11, (R7), (R8)                         ; destroys R0-R5
+        MOVL    IRP$L_UCB(R10), R5
+        MOVL    R8, R1
+        MOVL    R11, R2
+        SETIPL  #IPL$_IOLOCK8, ENVIRON=UNIPROCESSOR
+        TSTL    R9
+        BNEQ    20$
+        JSB     G^IOC$MOVTOUSER
+        BRB     30$
+20$:    MOVL    R9, R0
+        JSB     G^IOC$MOVTOUSER2
+30$:    MOVL    R0, R9
+        SETIPL  #0, ENVIRON=UNIPROCESSOR
+        ADDL2   R11, R7
+        SUBL2   R11, R6
+        BRB     10$
+40$:    POPL    R0                                      ; the block
+        JSB     G^EXE$DEANONPAGED                       ; (size from its header)
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+
+;       ACP_COPYIN_K(irp, buffer, length): the data of a write comes out of the caller's buffer (IOC$MOVFRUSER / IOC$MOVFRUSER2 through the driver's system page into a
+;       nonpaged buffer at IPL 8, then into the ACP's own buffer at IPL 0), 4096 bytes at a time. R0 = status. The mirror of ACP_COPYOUT_K.
+
+        .ENTRY  ACP_COPYIN_K, ^M<R2,R3,R4,R5,R6,R7,R8,R9,R10,R11>
+        MOVL    4(AP), R10                              ; the IRP
+        MOVL    IRP$L_UCB(R10), R5
+        TSTL    UCB$L_SVPN(R5)
+        BNEQ    5$
+        MOVZWL  #SS$_BADPARAM, R0
+        RET
+5$:     MOVL    8(AP), R7                               ; destination (the ACP's buffer)
+        MOVL    12(AP), R6                              ; bytes left
+        MOVL    #4096+16, R1
+        JSB     G^EXE$ALONONPAGED
+        BLBS    R0, 6$
+        MOVZWL  #SS$_INSFMEM, R0
+        RET
+6$:     MOVL    R2, R10
+        MOVW    R1, 8(R10)
+        MOVB    #DYN$C_MISC, 10(R10)
+        MOVAB   16(R10), R8                             ; the nonpaged buffer (data)
+        MOVL    4(AP), R10                              ; the IRP
+        PUSHL   R2                                      ; (the block, for the deallocation)
+        MOVL    IRP$L_UCB(R10), R5
+        MOVL    IRP$L_SVAPTE(R10), UCB$L_SVAPTE(R5)
+        MOVZWL  IRP$W_BOFF(R10), R0
+        MOVW    R0, UCB$W_BOFF(R5)
+        CLRL    R9
+10$:    TSTL    R6
+        BEQL    40$
+        MOVL    #4096, R11
+        CMPL    R6, R11
+        BGEQU   12$
+        MOVL    R6, R11
+12$:    MOVL    IRP$L_UCB(R10), R5
+        MOVL    R8, R1
+        MOVL    R11, R2
+        SETIPL  #IPL$_IOLOCK8, ENVIRON=UNIPROCESSOR
+        TSTL    R9
+        BNEQ    20$
+        JSB     G^IOC$MOVFRUSER
+        BRB     30$
+20$:    MOVL    R9, R0
+        JSB     G^IOC$MOVFRUSER2
+30$:    MOVL    R0, R9
+        SETIPL  #0, ENVIRON=UNIPROCESSOR
+        MOVC3   R11, (R8), (R7)                         ; destroys R0-R5
+        ADDL2   R11, R7
+        SUBL2   R11, R6
+        BRB     10$
+40$:    POPL    R0                                      ; the block
+        JSB     G^EXE$DEANONPAGED
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+
+;       ACP_SETDEV_K(value): UCB$L_DEVDEPEND of the unit (F$GETDVI "DEVDEPEND"): the server's dialect in the high word, its SMB2 capabilities in the low word.
+
+        .ENTRY  ACP_SETDEV_K, ^M<R5>
+        MOVL    MOUNT_UCB, R5
+        BEQL    90$
+        MOVL    4(AP), UCB$L_DEVDEPEND(R5)
+90$:    MOVL    #SS$_NORMAL, R0
+        RET
+
+;       R0 = 1 when no volume is left: the AQB is unlinked and freed, the caller may exit.
+
+        .ENTRY  ACP_DONE_K, ^M<R6>
+        MOVL    AQB_ADDR, R6
+        TSTB    AQB$B_MNTCNT(R6)
+        BEQL    10$
+        CLRL    R0
+        RET
+10$:    CALLS   #0, LOCK_IODB
+        PUSHL   R6
+        CALLS   #1, UNLINK_AQB
+        MOVL    R6, R0
+        JSB     G^EXE$DEANONPAGED
+        CALLS   #0, UNLOCK_IODB
+        MOVL    #1, R0
+        RET
+
+
+        .PAGE
+        .SBTTL  PROCESS_IRP
+
+;       4(AP) = IRP
+
+        .ENTRY  PROCESS_IRP, ^M<R2,R3,R4,R5,R6,R7,R8,R9,R10,R11>
+
+        MOVL    4(AP), R3
+        MOVL    IRP$L_UCB(R3), R5
+        MOVL    AQB_ADDR, R6
+        INCL    REQ_COUNT
+        MOVZWL  IRP$W_STS(R3), R0
+        LOGD    #^A/IRP_/, R3, 32(R3), 24(R3), R0       ; IRP, function word, window, status bits
+        MOVZWL  IRP$W_BCNT(R3), R0
+        LOGD    #^A/IRP2/, 44(R3), R0, 56(R3), 12(R3)   ; SVAPTE (the AIB), byte count/descriptors, IOSB, pid
+        BBC     #IRP$V_COMPLX, IRP$W_STS(R3), 30$       ; a complex (AIB) request?
+        JSB     LOG_AIB
+        JSB     ZERO_WIND                               ; window return = 0 unless this ACP says otherwise
+30$:    EXTZV   S^#IO$V_FCODE, S^#IO$S_FCODE, IRP$W_FUNC(R3), R0
+        CMPL    R0, #IO$_MOUNT
+        BNEQ    31$
+        BRW     DO_MOUNT
+31$:    CMPL    R0, #IO$_ACPCONTROL
+        BNEQ    32$
+        BRW     DO_DISMOUNT
+32$:    CMPL    R0, #IO$_ACCESS
+        BNEQ    33$
+        BRW     DO_ACCESS
+33$:    CMPL    R0, #IO$_MODIFY
+        BNEQ    40$
+        BRW     DO_CONTROL
+40$:    MOVL    #SS$_NOSUCHFILE, IRP$L_IOST1(R3)        ; everything else: fail, the log has what we need
+        PUSHL   R3
+        CALLS   #1, POST_BAD_IRP
+        RET
+
+FAIL_IRP:
+        MOVL    #SS$_NOSUCHFILE, IRP$L_IOST1(R3)
+        PUSHL   R3
+        CALLS   #1, POST_BAD_IRP
+        RET
+
+;       DO_ACCESS: step of the synthetic file system. The only name known: 000000.DIR;1 in the MFD (4,4,0), answered with FID (4,4,0).
+;       Everything else is refused. Looking up that name is the first thing RMS asks for SMA0:[000000].
+
+DO_ACCESS:
+        BBC     #IRP$V_COMPLX, IRP$W_STS(R3), FAIL_IRP
+        MOVL    IRP$L_SVAPTE(R3), R7
+        CMPB    AIB$B_TYPE(R7), #DYN$C_BUFIO
+        BNEQ    FAIL_IRP
+        CMPW    IRP$W_BCNT(R3), #3
+        BLSSU   FAIL_IRP
+        MOVL    AIB$L_DESCRIPT(R7), R8
+        MOVL    #2, R0
+        JSB     GET_TEXT                                ; the name: R1 text, R2 count
+        CMPL    R2, #12
+        BNEQ    FAIL_IRP
+        MOVL    R3, R9                                  ; CMPC3 destroys R0-R3
+        CMPC3   #12, (R1), MFD_NAME
+        BEQL    10$
+        MOVL    R9, R3
+        BRW     FAIL_IRP
+10$:    MOVL    R9, R3
+        MOVL    #1, R0
+        JSB     GET_TEXT                                ; the FIB
+        CMPL    R2, #16
+        BLSSU   FAIL_IRP
+        MOVL    #^X00040004, 4(R1)                      ; FIB$W_FID = (4,4,0): number, sequence, relative volume
+        CLRW    8(R1)
+        MOVL    #SS$_NORMAL, FIB$L_ACL_STATUS(R1)        ; EXPERIMENT: what a lookup of Files-11 returns besides the FID
+        MOVW    #1, FIB$W_VERLIMIT(R1)
+        LOGD    #^A/MFDF/, R1, (R1), 4(R1), 8(R1)
+        .IF NE SM_PARK
+        $SCHDWK_S DAYTIM=PARK_DELTA                     ; DEBUG: leave the requester waiting 45 s inside its $QIOW so SDA can read its exec stack
+        $HIBER_S
+        .ENDC
+        PUSHL   R3
+        CALLS   #1, POST_GOOD_IRP
+        RET
+
+
+;       DO_CONTROL: the SMBCTL control interface (src/lib/smctl.h, docs/smb-acp.md). IO$_MODIFY with the code in FIB$W_CNTRLFUNC;
+;       P2 = request block, P3/P4 = the reply length and bytes. SM_K_STATUS and SM_K_MOUNTS answer one record; SM_K_MOUNT stores the
+;       mount identity first. No SMB connection exists yet (the C engine is not in this ACP), so SM_F_CONNECTED is never set.
+
+DO_CONTROL:
+        BBC_W   #IRP$V_COMPLX, IRP$W_STS(R3), FAIL_IRP
+        MOVL    IRP$L_SVAPTE(R3), R7
+        CMPB    AIB$B_TYPE(R7), #DYN$C_BUFIO
+        BNEQ_W  FAIL_IRP
+        CMPW    IRP$W_BCNT(R3), #5                      ; window, FIB, request, reply length, reply
+        BLSSU_W FAIL_IRP
+        MOVL    AIB$L_DESCRIPT(R7), R8
+        MOVL    #1, R0
+        JSB     GET_TEXT                                ; the FIB
+        CMPL    R2, #24
+        BLSSU_W FAIL_IRP
+        MOVZWL  FIB$W_CNTRLFUNC(R1), R10
+        LOGD    #^A/CTL_/, R10, #0, #0, #0
+        CMPW    R10, #SM_K_STATUS
+        BEQL    8$
+        CMPW    R10, #SM_K_MOUNTS
+        BEQL    8$
+        CMPW    R10, #SM_K_MOUNT
+        BEQL    10$
+        BRW     FAIL_IRP
+8$:     BRW     20$
+10$:    MOVL    #2, R0
+        JSB     GET_TEXT                                ; the mount block
+        CMPL    R2, #SM_Q_SIZE
+        BEQL    11$
+        BRW     FAIL_IRP
+11$:    CMPW    (R1), #1                                ; MC.VER
+        BNEQ    19$
+        CMPW    2(R1), #SM_Q_SIZE                       ; MC.LEN
+        BNEQ    19$
+        CMPW    6(R1), #1                               ; MC.OPR = mount
+        BNEQ    19$
+        MOVZWL  10(R1), R0                              ; server length <= 63
+        CMPL    R0, #63
+        BGTRU   19$
+        MOVZWL  12(R1), R2                              ; share length <= 63
+        CMPL    R2, #63
+        BGTRU   19$
+        ADDL2   R2, R0
+        MOVZWL  14(R1), R2                              ; user length <= 32
+        CMPL    R2, #32
+        BGTRU   19$
+        ADDL2   R2, R0
+        MOVZWL  16(R1), R2                              ; key length <= 16
+        CMPL    R2, #16
+        BGTRU   19$
+        ADDL2   R2, R0
+        CMPL    R0, #176                                ; the packed bytes together
+        BGTRU   19$
+        BRB     14$
+19$:    BRW     FAIL_IRP
+14$:    MOVL    R3, R9                                  ; MOVC3 destroys R0-R5
+        MOVC3   #SM_Q_SIZE, (R1), ID_REC
+        MOVL    R9, R3
+        MOVL    IRP$L_UCB(R3), R5
+        MOVL    #1, ID_FLAGS
+20$:    MOVL    R3, R9
+        MOVC5   #0, (SP), #0, #SM_R_SIZE, REC_BUF       ; zero the record
+        MOVL    R9, R3
+        MOVL    IRP$L_UCB(R3), R5
+        MOVW    #1, REC_BUF+0                           ; ML.VER / SM_R_VER
+        MOVW    #SM_R_SIZE, REC_BUF+2                   ; length
+        MOVW    UCB$W_UNIT(R5), REC_BUF+4               ; unit
+        MOVL    ID_FLAGS, R0
+        MOVW    R0, REC_BUF+6                           ; SM_R_CNT: 1 = a mount block is held
+        MOVL    AQB$L_ACPPID(R6), REC_BUF+198           ; the ACP's pid
+        MOVL    REQ_COUNT, REC_BUF+194
+        BBC     #0, ID_FLAGS, 30$
+        BBC     #0, ID_REC+8, 21$                       ; MC.FLG trace -> ML.TRC
+        BISW2   #^X4000, REC_BUF+8
+21$:    MOVW    ID_REC+10, REC_BUF+12                   ; server, share and user lengths
+        MOVW    ID_REC+12, REC_BUF+14
+        MOVW    ID_REC+14, REC_BUF+16
+        MOVZWL  ID_REC+10, R0                           ; the packed names: server, share, user (NOT the key that follows them)
+        MOVZWL  ID_REC+12, R1
+        ADDL2   R1, R0
+        MOVZWL  ID_REC+14, R1
+        ADDL2   R1, R0
+        MOVL    R3, R9
+        MOVC3   R0, ID_REC+20, REC_BUF+18
+        MOVC3   #16, ID_REC+200, REC_BUF+202            ; the client UUID
+        MOVL    R9, R3
+        MOVL    IRP$L_UCB(R3), R5
+30$:    MOVL    #4, R0
+        JSB     GET_TEXT                                ; the reply buffer
+        MOVL    R2, R10                                 ; its size
+        CMPL    R10, #SM_R_SIZE
+        BLSSU   40$
+        MOVL    #SM_R_SIZE, R10
+40$:    MOVL    R3, R9
+        MOVC3   R10, REC_BUF, (R1)
+        MOVL    R9, R3
+        MOVL    IRP$L_UCB(R3), R5
+        MOVL    #3, R0
+        JSB     GET_TEXT                                ; the reply length word
+        CMPL    R2, #2
+        BLSSU   50$
+        MOVW    R10, (R1)
+50$:    PUSHL   R3
+        CALLS   #1, POST_GOOD_IRP
+        RET
+
+;       GET_TEXT: R8 = descriptor vector, R0 = index. Returns R1 = text address, R2 = count. Clobbers R0.
+
+GET_TEXT:
+        MOVAQ   (R8)[R0], R1
+        MOVZWL  2(R1), R2
+        MOVZWL  (R1), R0
+        ADDL2   R0, R1
+        INCL    R1                                      ; descriptor + offset + 1
+        RSB
+
+PARK_DELTA:
+        .LONG   ^XB8797400, ^XFFFFFFFF                  ; -120 s
+
+MFD_NAME:
+        .ASCII  /000000.DIR;1/
+
+DO_MOUNT:
+        CMPB    AQB$B_ACPTYPE(R6), #SM_K_ACPTYPE        ; is this our AQB?
+        BNEQ    10$
+        CMPB    AQB$B_CLASS(R6), #SM_K_ACPCLASS
+        BNEQ    10$
+        MOVL    R5, MOUNT_UCB
+        BISL2   #DEV$M_MNT, UCB$L_DEVCHAR(R5)           ; the volume is mounted
+        BISL2   #UCB$M_VALID, UCB$L_STS(R5)             ; and valid (else SHOW DEVICE says: mount verification timed out)
+        PUSHL   R3
+        CALLS   #1, POST_GOOD_IRP
+        RET
+10$:    MOVL    #SS$_WRONGACP, IRP$L_IOST1(R3)
+        PUSHL   R3
+        CALLS   #1, POST_BAD_IRP
+        RET
+
+DO_DISMOUNT:                                            ; (the work is DISMOUNT_CHECK, after the IRP is posted)
+        PUSHL   R3
+        CALLS   #1, POST_GOOD_IRP
+        RET
+
+        .PAGE
+        .SBTTL  LOG_AIB, DUMP_TEXT
+
+;       LOG_AIB: R3 = IRP (complex). Writes one 'ABD ' record per non-empty descriptor: index, count, user va, first longword; and the text of
+;       the FIB (index 1) and the name (index 2) as 'TXT ' records of 12 bytes. Descriptor layout (V7.3 $ABDDEF): +0 text offset word, +2 count word,
+;       +4 user va; the text is at descriptor address + offset + 1.
+
+LOG_AIB:
+        MOVL    IRP$L_SVAPTE(R3), R7                    ; the AIB
+        MOVZBL  AIB$B_TYPE(R7), R0
+        MOVZWL  AIB$W_SIZE(R7), R1
+        LOGD    #^A/AIB_/, R7, AIB$L_DESCRIPT(R7), R0, R1       ; address, first longword (a pointer?), type, size
+        CMPB    AIB$B_TYPE(R7), #DYN$C_BUFIO
+        BNEQ_W  90$
+        JSB     DUMP_RAW                                ; the whole AIB, 12 bytes per 'RAW_' record: offset, 3 longwords
+        MOVL    AIB$L_DESCRIPT(R7), R8                  ; the descriptor vector (a pointer into the AIB, seen: AIB+4C)
+        SUBL3   R7, R8, R0
+        CMPL    R0, #12
+        BLSSU_W 85$                                     ; outside the AIB: give up
+        MOVZWL  AIB$W_SIZE(R7), R1
+        CMPL    R0, R1
+        BGEQU_W 85$
+        MOVZWL  AIB$W_SIZE(R7), R4
+        ADDL2   R7, R4                                  ; R4 = end of the AIB: every read below stays inside [R7, R4)
+        MOVZWL  IRP$W_BCNT(R3), R9                      ; number of descriptors
+        CMPL    R9, #35
+        BLEQU   10$
+        MOVL    #35, R9
+10$:    CLRL    R10                                     ; index
+20$:    CMPL    R10, R9
+        BGEQU_W 90$
+        MOVAQ   (R8)[R10], R11                          ; this descriptor
+        ADDL3   #8, R11, R0
+        CMPL    R0, R4
+        BGTRU_W 85$                                     ; the descriptor itself is not inside the AIB
+        MOVZWL  2(R11), R1                              ; count
+        BEQL    80$
+        JSB     LOG_ABD                                 ; index, count, user va, text offset | count << 16
+        TSTL    R10
+        BEQL    80$                                     ; descriptor 0 is the window pointer return: no text
+        MOVZWL  (R11), R2
+        ADDL2   R11, R2
+        INCL    R2                                      ; text address: descriptor + offset + 1 (FSI 6.4.3)
+        CMPL    R2, R7
+        BLSSU   80$                                     ; text not inside the AIB
+        ADDL3   R1, R2, R0
+        CMPL    R0, R4
+        BGTRU   80$
+        CMPL    R10, #2
+        BLEQU   60$
+        CMPL    R1, #12                                 ; attributes: only the first 12 bytes of each
+        BLEQU   60$
+        MOVL    #12, R1
+60$:    JSB     DUMP_TEXT
+80$:    INCL    R10
+        BRB     20$
+85$:    LOGD    #^A/BADV/, R0, R1, #0, #0
+90$:    RSB
+
+LOG_ABD:
+        LOGD    #^A/ABD_/, R10, R1, 4(R11), (R11)
+        RSB
+
+;       DUMP_TEXT: R2 = text, R1 = length (at most 72 are logged), R10 = descriptor index. Clobbers R0.
+
+DUMP_TEXT:
+        PUSHR   #^M<R1,R3,R4,R7>
+        CMPL    R1, #72
+        BLEQU   10$
+        MOVL    #72, R1
+10$:    CLRL    R4                                      ; offset
+20$:    CMPL    R4, R1
+        BGEQU   90$
+        ADDL3   R2, R4, R7
+        ASHL    #16, R10, R0
+        BISL2   R4, R0                                  ; index << 16 | offset
+        LOGD    #^A/TXT_/, R0, (R7), 4(R7), 8(R7)
+        ADDL2   #12, R4
+        BRB     20$
+90$:    POPR    #^M<R1,R3,R4,R7>
+        RSB
+
+;       DUMP_RAW: R7 = AIB. Logs the AIB bytes (at most 1024) as 'RAW_' records: offset, three longwords. Preserves R0-R7.
+
+DUMP_RAW:
+        PUSHR   #^M<R0,R1,R2,R3>
+        MOVZWL  AIB$W_SIZE(R7), R1
+        CMPL    R1, #1024
+        BLEQU   10$
+        MOVL    #1024, R1
+10$:    CLRL    R2                                      ; offset
+20$:    CMPL    R2, R1
+        BGEQU   90$
+        ADDL3   R7, R2, R3
+        LOGD    #^A/RAW_/, R2, (R3), 4(R3), 8(R3)
+        ADDL2   #12, R2
+        BRB     20$
+90$:    POPR    #^M<R0,R1,R2,R3>
+        RSB
+
+
+;       ZERO_WIND: R3 = complex IRP. Puts 0 into the text of descriptor 0, the window pointer return (count stays 4). Measured: for IO$M_ACCESS the
+;       FDT (ACP$ACCESS, IO_ROUTINES+0A3E4) does INCL CCB$L_WIND, i.e. marks the channel 'open in progress' with window = 1, and BUILDACPBUF puts that 1 into the
+;       window text. Completion copies the text back into CCB$L_WIND, so an open that fails MUST return 0 here. Otherwise the channel keeps the bogus
+;       window 1 and its $DASSGN issues IO$_DEACCESS against it and hangs in RWAST for ever (the process cannot be stopped). A successful open
+;       will return the address of a WCB instead. Clobbers R0, R1, R7, R8.
+
+ZERO_WIND:
+        MOVL    IRP$L_SVAPTE(R3), R7
+        CMPB    AIB$B_TYPE(R7), #DYN$C_BUFIO
+        BNEQ_W  80$
+        MOVL    AIB$L_DESCRIPT(R7), R8
+        SUBL3   R7, R8, R0
+        CMPL    R0, #12
+        BLSSU_W  80$
+        MOVZWL  AIB$W_SIZE(R7), R1
+        SUBL2   #8, R1
+        CMPL    R0, R1
+        BGTRU_W  80$
+        MOVZWL  2(R8), R1
+        CMPW    R1, #4
+        BNEQ_W  80$                                     ; not the 4-byte window return we expect
+        MOVZWL  (R8), R0
+        ADDL2   R8, R0
+        INCL    R0                                      ; text address: descriptor + offset + 1
+        CMPL    R0, R7
+        BLSSU_W  80$
+        MOVZWL  AIB$W_SIZE(R7), R1
+        ADDL2   R7, R1
+        SUBL2   #4, R1
+        CMPL    R0, R1
+        BGTRU_W  80$
+        LOGD    #^A/ZWND/, R0, (R0), 4(R8), -1(R0)      ; text address, old window text, USERVA, the access-mode byte before the text
+        CLRL    (R0)
+        RSB
+80$:    LOGD    #^A/ZWNO/, R7, R8, R0, R1
+        RSB
+
+
+        .PAGE
+        .SBTTL  POST_GOOD_IRP, POST_BAD_IRP
+
+;       4(AP) = IRP. POST_BAD_IRP expects IRP$L_IOST1 already set. Both finish the transaction and run DISMOUNT_CHECK.
+
+        .ENTRY  POST_GOOD_IRP, ^M<R3,R5>
+        MOVL    4(AP), R3
+        MOVZWL  #SS$_NORMAL, IRP$L_IOST1(R3)
+        BRB     POST_COMMON
+
+        .ENTRY  POST_BAD_IRP, ^M<R3,R5>
+        MOVL    4(AP), R3
+
+POST_COMMON:
+        CLRL    IRP$L_IOST2(R3)                         ; the IOSB comes from IRP$L_MEDIA and +4 (= IOST1, IOST2)
+        MOVL    IRP$L_UCB(R3), R5
+        BBC     #IRP$V_COMPLX, IRP$W_STS(R3), 10$
+        BISW2   #IRP$M_FUNC, IRP$W_STS(R3)              ; IOC$IOPOST frees the AIB at once unless IRP$V_FUNC is set: with it the kernel AST
+                                                        ; copies every AIB descriptor back (window, FIB, result) to the caller
+10$:    MOVL    UCB$L_VCB(R5), R0
+        BBS     #IRP$V_COMPLX, IRP$W_STS(R3), 11$       ; an AIB request (EXE$QIOACPPKT counted it): take it back
+        EXTZV   S^#IO$V_FCODE, S^#IO$S_FCODE, IRP$W_FUNC(R3), R1
+        CMPL    R1, #IO$_MOUNT
+        BEQL    11$
+        CMPL    R1, #IO$_ACPCONTROL
+        BEQL    11$
+        BRB     12$                                     ; a transfer (window turn) is not counted when it is queued (measured, R2: the count went to
+                                                        ; -1 after one failed READ): nothing to take back
+11$:    ADAWI   #-1, VCB$W_TRANS(R0)                    ; one transaction fewer: BEFORE the post. The post completes the user's I/O at once (IPL 4)
+                                                        ; and a higher-priority user process (SMBCTL, DISMOUNT) can run before this ACP gets the
+                                                        ; CPU back: with the decrement after the post it saw a volume that still had a transaction
+                                                        ; (%DISM-W-USERFILES, 1 user file open) right after its own request completed
+12$:     LOGD    #^A/POST/, R3, IRP$L_IOST1(R3), IRP$W_STS(R3), #0
+        JSB     G^COM$POST                              ; to I/O postprocessing (the IRP is not ours any more)
+        PUSHL   R5
+        CALLS   #1, DISMOUNT_CHECK
+        RET
+
+        .PAGE
+        .SBTTL  DISMOUNT_CHECK, CHECK_ACP_DONE
+
+;       DISMOUNT_CHECK: 4(AP) = UCB. When the unit is marked for dismount and the volume is idle, disconnect and free the VCB.
+;       (Runs at fork IPL: this code is locked in the working set.)
+
+        .ENTRY  DISMOUNT_CHECK, ^M<R5,R6>
+        MOVL    4(AP), R5
+        BBS     #DEV$V_DMT, UCB$L_DEVCHAR(R5), 5$
+        BRW     100$
+5$:     CALLS   #0, LOCK_IODB
+        FORKLOCK SAVIPL=-(SP)
+        MOVL    UCB$L_VCB(R5), R0
+        CMPW    VCB$W_TRANS(R0), #1                     ; idle? (1, not 0, is the initial count)
+        BNEQ    20$
+        BICL2   #DEV$M_MNT!DEV$M_DMT, UCB$L_DEVCHAR(R5)
+        BICL2   #UCB$M_VALID, UCB$L_STS(R5)
+        CLRL    UCB$L_VCB(R5)
+        MOVL    VCB$L_AQB(R0), R6
+        JSB     G^COM$DRVDEALMEM                        ; free the VCB
+        DECB    AQB$B_MNTCNT(R6)
+        DECL    AQB$L_MOUNT_COUNT(R6)
+        BBC     #UCB$V_DELETEUCB, UCB$L_STS(R5), 20$    ; a clone: the volume's reference goes; the unit is deleted when the last channel
+        DECW    UCB$W_REFC(R5)                          ; (the dismounting process's own) is deassigned
+20$:    FORKUNLOCK NEWIPL=(SP)+
+        CALLS   #0, UNLOCK_IODB
+100$:   MOVZWL  #SS$_NORMAL, R0
+        RET
+
+DISMOUNT_CHECK_END:
+
+;       CHECK_ACP_DONE: called when the queue is empty; with no volume left, unlink and free the AQB and end the process.
+
+        .ENTRY  CHECK_ACP_DONE, ^M<R6>
+        MOVL    AQB_ADDR, R6
+        TSTB    AQB$B_MNTCNT(R6)
+        BEQL    10$
+        RET
+10$:    CALLS   #0, LOCK_IODB
+        PUSHL   R6
+        CALLS   #1, UNLINK_AQB
+        MOVL    R6, R0
+        JSB     G^EXE$DEANONPAGED
+        CALLS   #0, UNLOCK_IODB
+        $DELPRC_S
+
+        .END

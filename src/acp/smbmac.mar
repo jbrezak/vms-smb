@@ -1,0 +1,78 @@
+;++
+; SMBMAC -- the LOGD macro (a macro library: LIBRARY/MACRO/CREATE SMBMAC.MLB SMBMAC.MAR) and the ring layout shared by the SMBPROBE driver
+; and ACP. docs/smb-acp.md.
+;
+; LOGD tag, d1, d2, d3, d4   appends a record to the kernel log ring whose address is in UCB$L_DEVDEPND2 of the unit.
+; R5 must hold the UCB address. Every register is preserved; nothing happens when no ring is attached (DEVDEPND2 = 0). The arguments
+; are operands that can be pushed (registers, memory, immediates); they are all read before any register is changed.
+; The ring and the routine it calls (KLOG_PUT in the ACP image, SM_KLOG_PUT in the driver, set with the symbol LOGPUT) are in klogk.mar.
+;--
+        .MACRO  LOGD    TAG, D1=#0, D2=#0, D3=#0, D4=#0, PUT=KLOG_PUT, ?L1
+        PUSHL   D4
+        PUSHL   D3
+        PUSHL   D2
+        PUSHL   D1
+        PUSHL   TAG
+        PUSHR   #^M<R0,R1,R2,R3,R4,R5>
+        MOVL    UCB$L_DEVDEPND2(R5), R5        ; the ring (0 = none attached)
+        BEQL    L1
+        MOVL    24(SP), R0                      ; tag
+        MOVL    28(SP), R1
+        MOVL    32(SP), R2
+        MOVL    36(SP), R3
+        MOVL    40(SP), R4
+        JSB     PUT
+L1:     POPR    #^M<R0,R1,R2,R3,R4,R5>
+        ADDL2   #20, SP
+        .ENDM   LOGD
+
+;       Word-displacement versions of the conditional branches (the branch distance of the byte forms is too short for the error exits).
+        .MACRO  BLBC_W  SRC, DST, ?L1
+        BLBS    SRC, L1
+        BRW     DST
+L1:
+        .ENDM   BLBC_W
+
+        .MACRO  BNEQ_W  DST, ?L1
+        BEQL    L1
+        BRW     DST
+L1:
+        .ENDM   BNEQ_W
+
+        .MACRO  BBS_W   POS, BASE, DST, ?L1
+        BBC     POS, BASE, L1
+        BRW     DST
+L1:
+        .ENDM   BBS_W
+
+        .MACRO  BBC_W   POS, BASE, DST, ?L1
+        BBS     POS, BASE, L1
+        BRW     DST
+L1:
+        .ENDM   BBC_W
+
+;       BBSSI_W: sets the bit (interlocked) and goes to DST when it was already set.
+        .MACRO  BBSSI_W POS, BASE, DST, ?L1, ?L2
+        BBSSI   POS, BASE, L1
+        BRB     L2
+L1:     BRW     DST
+L2:
+        .ENDM   BBSSI_W
+
+        .MACRO  BLSSU_W DST, ?L1
+        BGEQU   L1
+        BRW     DST
+L1:
+        .ENDM   BLSSU_W
+
+        .MACRO  BGEQU_W DST, ?L1
+        BLSSU   L1
+        BRW     DST
+L1:
+        .ENDM   BGEQU_W
+
+        .MACRO  BGTRU_W DST, ?L1
+        BLEQU   L1
+        BRW     DST
+L1:
+        .ENDM   BGTRU_W

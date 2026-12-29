@@ -1,0 +1,494 @@
+! SMBCTL.HLP -- online help for SMBCTL, the control program of the SMB server
+! (smbd) and of the SMB client file system (SMAn: units).  Source of the module
+! SMBCTL in the help library SMBHELP.HLB, built and registered by
+! tools/SMB_HELP_INSTALL.COM.  Format: OpenVMS Librarian help source (see the
+! vms-help-file skill).  The same text answers HELP at the SMBCTL> prompt (the
+! program reads the library: show_help in smbctl.c).  Keep it in step with
+! SMBCTL.CLD, src/ctl/smbctl.c (show_usage and the parsers), docs/smbd.md
+! section 5 and docs/smb-acp.md.
+1 SMBCTL
+   Maintains the SMB server's share registry and user mappings, and mounts
+   shares of other SMB servers as local disks (SMA0: and its clones).
+
+   Format
+
+     SMBCTL [command [parameters] [/qualifiers]]
+
+   SMBCTL is a DCL command (SMBCTL.CLD): DCL parses the line, so the
+   qualifiers can be abbreviated and negated as usual, and text in quotes
+   keeps its case.  With a command on the line SMBCTL performs it and
+   exits; with none it prompts (SMBCTL>) for commands until EXIT or
+   CTRL/Z.  HELP at the prompt gives this text.
+
+   Two groups of commands:
+
+     o  the SMB server: ADD, SET, SHOW and REMOVE for SHARE and USER, and
+        SHOW SERVER.  They edit the files the server reads (the logicals
+        SMBD$SHARES and SMBD$USERS); a change applies to the next
+        connection.
+     o  the SMB client file system: MOUNT, SHOW MOUNTS, SHOW STATUS,
+        SHOW SHARES, SHOW CLIENT and SET CLIENT ID.  They need the driver
+        and the ACP (started by SMBC_STARTUP.COM).
+
+   Additional topics: Setup and Command_line say how the command is made
+   known to DCL and what to quote; Examples, Messages and Privileges
+   follow the commands.
+
+2 Setup
+   SMBC_STARTUP.COM (the client, at boot) and the installer (the
+   server) add SMBCTL to the system command table with
+   SMBCTL_DCLTABLES.COM, so every login and batch job has the command.
+   A process that was already logged in gets it at its next login, or
+   with SET COMMAND:
+
+     $ @SYS$SYSDEVICE:[TCPIP$SMB]SMB_LOGIN
+
+   (SMBD_LOGIN for a server-only installation).  To take the command out
+   of the system table again (SYSPRV, CMKRNL):
+
+     $ @SYS$SYSDEVICE:[TCPIP$SMB]SMBCTL_DCLTABLES REMOVE
+
+   Without the command definition SMBCTL can still be a foreign command:
+
+     $ SMBCTL :== $SYS$SYSDEVICE:[TCPIP$SMB]SMBCTL.EXE
+
+   It then reads its line itself (see Command_line) and does the same.  A
+   symbol named SMBCTL takes precedence over the command.  Do not define
+   it as "RUN image": RUN takes no parameters.
+
+2 Command_line
+   DCL rules apply to the line.
+
+   Quotes.  A parameter that holds a slash (//server/share) goes in
+   quotes, or is written the Windows way, \\server\share.  Text whose
+   case matters (a password, a /COMMENT) goes in quotes too: DCL makes
+   everything else upper case.  A password on the command line is for
+   command procedures only; with a user and no password SMBCTL asks, with
+   no echo.
+
+   Abbreviations.  Command and object names, and qualifiers, may be
+   shortened to what is unambiguous (three characters for the ones SMBCTL
+   reads itself: ADD, SET, SHO, REM, MOU, HEL; SHA, USE, SER, CLI,
+   MOUNTS, STA).  SHOW SHARES, to a remote server, is written in full.
+
+   Names.  DCL's upper case reaches share names, user names and logical
+   names; the server compares them without regard to case.
+
+   At the SMBCTL> prompt the line is split at blanks, "quoted text" keeps
+   its blanks and case, and the qualifiers are the same.
+
+2 ADD
+   Adds a share or a user to the server's configuration.
+
+   Format
+
+     ADD SHARE name root [/COMMENT="text"] [/WRITE] [/EA=IGNORE]
+     ADD USER name {/VMS_USER=vmsuser | /NOVMS_USER} [/HASH=hex32] [/FORCE]
+
+3 SHARE
+   Format
+
+     ADD SHARE name root [/COMMENT="text"] [/WRITE] [/EA=IGNORE]
+
+   Registers a directory as a share.  The share is read-only unless you
+   give /WRITE.  name is 1 to 79 printable characters without
+   \ / : * ? " < > | and is not IPC$ (the pipe share is built in); root
+   is an existing directory (DEV:[DIR.SUB], up to 8 levels, or the master
+   file directory DEV:[0,0]).  At most eight shares.
+
+   SMBCTL checks that root exists as the administrator who runs it.  The
+   server does not open the root itself: every client acts as its mapped
+   VMS user and that user's own protection decides whether the root can
+   be opened (SMBCTL-I-ACCESS reminds you).
+
+3 USER
+   Format
+
+     ADD USER name /VMS_USER=vmsuser [/HASH=hex32] [/FORCE]
+     ADD USER name /NOVMS_USER [/HASH=hex32]
+
+   Adds an SMB account and maps it to a VMS user (the server then acts as
+   that user: RMS and the file system apply that user's protection) or,
+   with /NOVMS_USER, to the service account.  One of the two qualifiers
+   is required: the VMS user is always written down.
+
+   SMBCTL asks for the password twice, without echo.  A password is
+   never accepted as a command-line word; /HASH imports a prepared NT
+   hash instead.  The VMS user must exist (checked with $GETUAI;
+   /FORCE records it anyway); a DISUSER account gets a warning.
+
+2 EXIT
+   Leaves the SMBCTL> prompt.  QUIT is the same.  CTRL/Z does too.
+
+2 HELP
+   Format
+
+     HELP [topic [subtopic]]
+
+   At the SMBCTL> prompt, HELP and ? give this text; HELP MOUNT or
+   HELP SET SHARE give one topic.  On the DCL line SMBCTL HELP [topic]
+   does the same, and so does $ HELP SMBCTL [topic].
+
+   The text comes from the help library SYS$HELP:SMBHELP.HLB
+   (@SMB_HELP_INSTALL, run by SMBC_STARTUP.COM).  Without it SMBCTL shows
+   a one-screen list of the commands.
+
+2 MOUNT
+   Mounts a share of an SMB server as a disk.  The mount clones a unit
+   SMAn: from the template SMA0:, starts its ACP and connects.  The mount
+   is private by default: the unit belongs to your process, its logical
+   name SMB$HOST-SHARE is in your job's table, and it is dismounted when
+   your session ends.  /SYSTEM makes it public.
+
+   Format
+
+     MOUNT "//server/share" [user [password]] [SMAn:] [/SYSTEM|/GROUP]
+           [/TRACE]
+
+   The first parameter is the share, in quotes (//server/share) or as
+   \\server\share.  server is a host name or IP address, optionally with
+   :port (\\vax.example:1445\wtest).  With a user but no password (or with
+   *) SMBCTL asks for the password without echo.  The password is turned
+   into its NTLM hash at once; only the hash is sent and kept.  Put a
+   password given on the line in quotes: DCL would make it upper case.
+
+   The unit is chosen by the system: do not give a device.  When the
+   connection does not come up the unit is dismounted again.  Dismount
+   with the system command DISMOUNT SMAn:.
+
+   After a successful mount SMBCTL prints the logical name of the unit and
+   sets two DCL global symbols for the command procedure that ran it:
+
+      SMBCTL-I-LOGICAL, SMB$VAX-DATA = SMA140: (job table)
+      SMBCTL_DEVICE  = "SMA140:"             the unit
+      SMBCTL_LOGICAL = "SMB$VAX-DATA"    its logical name
+
+   The name is SMB$, the short host name, a hyphen and the share, in upper
+   case.  A private mount defines it in the job table, a /SYSTEM mount in
+   the system table.
+
+   As with the system MOUNT command, /SYSTEM needs the SYSNAM privilege
+   and /GROUP needs GRPNAM (your authorized privileges); a private mount
+   needs no privilege.  /GROUP is not implemented yet.
+
+   SMBCTL is installed with CMKRNL, WORLD and READALL by SMBC_STARTUP.COM;
+   it uses them only for the mount itself and to read the server's seed
+   file.  Needs the driver (SMA0:) and the logical SMBC$ACP.
+
+3 Examples
+
+   $ SMBCTL MOUNT \\SERVER\DATA ALICE "secret"
+   $ SMBCTL MOUNT "//192.0.2.5:1445/WTEST" TESTUSER
+   $ DIRECTORY SMA1:[000000]
+   $ DISMOUNT SMA1:
+   $ ! in a command procedure: the unit and its logical name are symbols
+   $ SMBCTL MOUNT \\SERVER\DATA ALICE "secret"
+   $ DIRECTORY 'SMBCTL_LOGICAL':[000000]
+
+2 REMOVE
+   Removes a share or a user.
+
+   Format
+
+     REMOVE SHARE name
+     REMOVE USER name
+
+   Removing a user stops that user at the next logon; a user already
+   logged on keeps the connection until it ends.
+
+2 SET
+   Changes a share, a user, or the client identity.
+
+   Format
+
+     SET SHARE name [root] [/COMMENT="text"] [/WRITE | /NOWRITE]
+                    [/EA=IGNORE | /EA=STRICT]
+     SET USER name [/VMS_USER=vmsuser | /NOVMS_USER] [/PASSWORD]
+                   [/HASH=hex32] [/FORCE]
+     SET CLIENT ID
+
+3 SHARE
+   Format
+
+     SET SHARE name [root] [/COMMENT="text"] [/WRITE | /NOWRITE]
+                    [/EA=IGNORE | /EA=STRICT]
+
+   Changes the root, the comment, the access mode (/WRITE, /NOWRITE) or
+   the EA policy (/EA=) of an existing share.  What you do not mention
+   is kept.
+
+3 USER
+   Format
+
+     SET USER name [/VMS_USER=vmsuser | /NOVMS_USER] [/PASSWORD]
+                   [/HASH=hex32] [/FORCE]
+
+   Needs at least one of /VMS_USER, /NOVMS_USER, /PASSWORD (asks twice,
+   no echo) or /HASH.
+
+3 CLIENT
+   SET CLIENT ID
+
+   Makes a new client UUID for this node.  Servers keep state per
+   client UUID: change it only on purpose (a new identity looks like a
+   new machine).
+
+2 SHOW
+   Displays configuration and state.
+
+   Format
+
+     SHOW SHARE [name]
+     SHOW USER [name] [/FULL]
+     SHOW SERVER
+     SHOW CLIENT
+     SHOW MOUNTS
+     SHOW STATUS
+     SHOW SHARES \\server user [password]
+
+3 SHARE
+   SHOW SHARE [name]
+
+   Lists the shares of the server (name, read-write or read-only, root,
+   comment), or one share.
+
+3 USER
+   Format
+
+     SHOW USER [name] [/FULL]
+
+   Lists the accounts: the SMB name, the VMS user it acts as ("service
+   account" when it is not mapped) and whether a password is set.
+   Password hashes are never shown.  /FULL also checks the VMS users
+   (needs SYSPRV): NO SUCH VMS USER or DISABLED (DISUSER) is reported.
+
+3 SERVER
+   SHOW SERVER
+
+   Shows the shares file and the users file the server reads and how
+   many entries each has.
+
+3 CLIENT
+   SHOW CLIENT
+
+   Shows the UUID of this node's SMB client.  It is made on first use
+   and kept in SYS$MANAGER:SMBC_CLIENTID.DAT.
+
+3 MOUNTS
+   SHOW MOUNTS
+
+   Lists the mounted units (SMAn:) with the server, share and user they
+   are connected to, the dialect and capabilities the server offered,
+   the request count, the ACP process, and the idle-probe state.  A
+   private mount of another user is shown as one line.
+
+3 STATUS
+   SHOW STATUS
+
+   Shows the driver, every unit (mounted or not) and the ACP.
+
+3 SHARES
+   Format
+
+     SHOW SHARES \\server user [password]
+
+   Lists the shares a remote server offers (the server's share
+   enumeration).  A user is required; anonymous enumeration is not
+   supported yet.  With no password (or *) SMBCTL asks for it.  The
+   server is written \\server or in quotes ("//server"); SHARES is
+   written in full.
+
+2 Qualifiers
+   Which command takes which qualifier.  DCL checks the spelling; SMBCTL
+   checks the combination (SMBCTL-E-...).
+
+     /COMMENT=   ADD SHARE, SET SHARE
+     /EA=        ADD SHARE, SET SHARE
+     /FORCE      ADD USER, SET USER
+     /FULL       SHOW USER
+     /GROUP      MOUNT
+     /HASH=      ADD USER, SET USER
+     /PASSWORD   SET USER
+     /SYSTEM     MOUNT
+     /TRACE      MOUNT
+     /VMS_USER=  ADD USER, SET USER
+     /WRITE      ADD SHARE, SET SHARE
+
+3 /COMMENT
+   /COMMENT="text"
+
+   Sets the comment shown in the share list (ADD SHARE, SET SHARE).
+   Put the text in quotes to keep its case and blanks.
+
+3 /EA
+   /EA=IGNORE
+   /EA=STRICT
+
+   ADD SHARE, SET SHARE.  Chooses what the share does with extended
+   attributes (EAs) that a client sets.  Only the DEC-ODS-1 EA, which
+   carries the Files-11 record attributes, is stored.  The default
+   (STRICT) refuses any other EA with an error; /EA=IGNORE accepts it
+   and drops it, which some clients need.
+
+3 /FORCE
+   /FORCE
+
+   ADD USER, SET USER.  Records the VMS user even when no such user is
+   found in the authorization file.
+
+3 /FULL
+   /FULL
+
+   SHOW USER.  Also checks each mapped VMS user in the authorization
+   file (needs SYSPRV).
+
+3 /GROUP
+   /GROUP
+
+   MOUNT.  Makes a group mount, as MOUNT/GROUP does.  Needs the GRPNAM
+   privilege.  Not implemented yet.
+
+3 /HASH
+   /HASH=hex32
+
+   ADD USER, SET USER.  Stores a prepared NT hash (32 hexadecimal
+   digits) instead of asking for the password.  Make it on another
+   machine with an NT hash tool; a password is never put on the command
+   line.
+
+3 /NOVMS_USER
+   /NOVMS_USER
+
+   ADD USER, SET USER.  The account acts as the service account: no
+   impersonation.  Use it only where that is intended.  (The negated
+   form of /VMS_USER.)
+
+3 /NOWRITE
+   /NOWRITE
+
+   SET SHARE.  Makes the share read-only again.  (The negated form of
+   /WRITE.)
+
+3 /PASSWORD
+   /PASSWORD
+
+   SET USER.  Asks for a new password (twice, no echo).
+
+3 /SYSTEM
+   /SYSTEM
+
+   MOUNT.  Makes a public (system-wide) mount, as MOUNT/SYSTEM does: any
+   process can use the unit, its logical name is in the system table, and
+   it stays until it is dismounted.  Needs the SYSNAM privilege.  Without
+   /SYSTEM a mount is private.
+
+3 /TRACE
+   /TRACE
+   /NOTRACE
+
+   MOUNT.  /TRACE makes the ACP of the new unit log every request and
+   reply (large output).  The default is /NOTRACE.
+
+3 /VMS_USER
+   /VMS_USER=vmsuser
+
+   ADD USER, SET USER.  The VMS user the account acts as.  The name is
+   made upper case and must be 1 to 31 letters, digits, $ and _.
+
+3 /WRITE
+   /WRITE
+
+   ADD SHARE, SET SHARE.  Makes the share read-write; shares are
+   read-only otherwise.  /NOWRITE (SET SHARE) makes it read-only again.
+
+2 Logical_names
+   The server and SMBCTL share these system-table logicals; they name the
+   files SMBCTL edits.
+
+     SMBD$SHARES    the share registry (default SHARES.DAT)
+     SMBD$USERS     the account file (default USERS.DAT)
+
+   The client side uses
+
+     SMBC$ACP       the ACP image the mount starts
+     SMBC$CLIENTID  the file holding this node's client UUID
+     SMBC$SMBCTL    the SMBCTL image (the command definition runs it)
+
+   SMBC_STARTUP.COM defines the client's logicals; the installer
+   defines the server's.  Without SMBD$SHARES and SMBD$USERS the share and
+   user commands fail with SMBCTL-F-NOLOGICALS.
+
+2 Files
+   The configuration files SMBCTL edits or reads.  HELP SMBCTL FILES
+   name shows one.
+
+3 SHARES_DAT
+   The share registry: one line per share, "name root [=rw|=ro]
+   [=ea:ignore|=ea:strict] [comment]".  Hand-written comments and layout
+   survive edits.  Each edit is checked with the server's own parser,
+   written to a new file and renamed over the old one, and older versions
+   are purged.
+
+3 USERS_DAT
+   The accounts: "name hash vmsuser" per line ("-" as the VMS user: the
+   service account).  Hashes are NTLM hashes of the passwords, never the
+   passwords.  Keep the file protected.
+
+3 SMBC_CLIENTID_DAT
+   The client UUID of this node (SYS$MANAGER).
+
+3 SMBCTL_CLD
+   SMBCTL.CLD, the command definition, in the directory of SMBCTL.EXE
+   (SYS$SYSDEVICE:[TCPIP$SMB]).  SET COMMAND loads it.
+
+2 Privileges
+   The share and user commands need write access to the directory of the
+   configuration files (an account with SYSPRV, or the service group),
+   and SYSPRV for /FULL.  MOUNT needs no privilege of its own (SMBCTL is
+   installed with CMKRNL), but /SYSTEM needs SYSNAM and /GROUP GRPNAM.
+   SHOW SHARES needs none either (SMBCTL reads the seed file itself).
+   SHOW MOUNTS, SHOW STATUS, SHOW CLIENT and SHOW SHARES only look: they
+   change nothing.
+
+2 Messages
+   SMBCTL-F-NOLOGICALS   SMBD$SHARES and SMBD$USERS are not defined.
+   SMBCTL-E-MOUNT        the mount failed: no CMKRNL, no SMBC$ACP, or the
+                         driver is not loaded (SMBC_STARTUP.COM).
+   SMBCTL-E-NOTCONNECTED the unit was made but the server did not accept
+                         the connection (the stage and the server's NT
+                         status are shown); the unit is dismounted again.
+   SMBCTL-W-UNVERIFIED   the VMS user could not be checked (no SYSPRV).
+   SMBCTL-W-DISUSER      the VMS user is disabled: logons will fail.
+   DCL-W-NOKEYW          //server/share was not in quotes: DCL took the
+                         slash for a qualifier.  Quote it or write
+                         \\server\share.
+   DCL-W-MAXPARM         too many parameters: a value with blanks or a
+                         comma needs quotes.
+
+2 Examples
+
+   1.  $ SMBCTL ADD SHARE DATA DUA0:[DATA] /COMMENT="Project data" /WRITE
+       $ SMBCTL ADD USER ALICE /VMS_USER=ALICE
+
+       Serves DUA0:[DATA] as DATA, writable, and lets ALICE log on as the
+       VMS user ALICE.  SMBCTL asks for the password.
+
+   2.  $ SMBCTL SET SHARE DATA /NOWRITE
+
+       Makes the share read-only.
+
+   3.  $ SMBCTL SHOW USER /FULL
+
+       Lists the accounts and checks the VMS users.
+
+   4.  $ SMBCTL MOUNT \\PC1\DOCS ALICE
+       $ SMBCTL SHOW MOUNTS
+
+       Mounts the share DOCS of PC1 on a new SMAn: unit (asks for ALICE's
+       password) and shows the mounts.
+
+   5.  $ SMBCTL
+       SMBCTL> HELP MOUNT
+       SMBCTL> EXIT
+
+       The prompt, and the help of one command.

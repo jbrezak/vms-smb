@@ -1,0 +1,55 @@
+!  SMBCTL.CLD -- the DCL command definition of SMBCTL: the SMB server's share and user registry and the SMB client file system (MOUNT).
+!
+!  Set it up for a process with   $ SET COMMAND <home>SMBCTL.CLD   (SMB_LOGIN.COM does, written by SMBC_STARTUP.COM), or for the system by
+!  adding it to DCLTABLES (docs/smb-acp.md).  The image is found through the logical SMBC$SMBCTL (the system logical SMBC_STARTUP.COM defines).
+!
+!  One flat definition: DCL parses the command line (parameters P1-P6, the qualifiers with their abbreviations, negation and quoted values) and the
+!  image reads it with the CLI$ routines (src/ctl/smbctl.c, cli_fill) into the same words and qualifiers the foreign-command parser makes, so the
+!  rest of the program is the same either way ($ SMBCTL :== $SYS$SYSDEVICE:[TCPIP$SMB]SMBCTL.EXE still works, and a symbol of that name wins over
+!  this verb).  Which parameters and qualifiers go with which command is checked by the image (it says SMBCTL-E-...): a nested DCL syntax per
+!  command was tried first and DCL 7.3 does not take it for the second level (every such command was "too many parameters").
+!
+!  P1  ADD | SET | SHOW | REMOVE | MOUNT | HELP         (none: the SMBCTL> prompt)
+!  P2  the object (SHARE, USER, SERVER, CLIENT, MOUNTS, STATUS, SHARES) or, for MOUNT, the share
+!  P3-P6  what the command takes: names, the root, the user and password, the unit (see SMBCTL.HLP)
+!
+!  DCL's rules apply: a parameter that holds a / (//server/share) is in quotes or is written \\server\share; text whose case matters (a
+!  password, a /COMMENT) is in quotes, DCL makes the rest upper case.
+!
+!  Keep in step with SMBCTL.HLP, show_usage (smbctl.c).
+
+MODULE SMBCTL_CLD
+
+DEFINE VERB SMBCTL
+    IMAGE "SMBC$SMBCTL"
+    PARAMETER P1, LABEL=P1, VALUE(TYPE=SMBCTL_COMMANDS), PROMPT="Command"
+    PARAMETER P2, LABEL=P2, VALUE
+    PARAMETER P3, LABEL=P3, VALUE
+    PARAMETER P4, LABEL=P4, VALUE
+    PARAMETER P5, LABEL=P5, VALUE
+    PARAMETER P6, LABEL=P6, VALUE
+    QUALIFIER COMMENT, LABEL=COMMENT, VALUE(REQUIRED)
+    QUALIFIER WRITE, LABEL=WRITE, NEGATABLE
+    QUALIFIER EA, LABEL=EA, VALUE(REQUIRED, TYPE=SMBCTL_EA_POLICY)
+    QUALIFIER VMS_USER, LABEL=VMS_USER, NEGATABLE, VALUE
+    QUALIFIER HASH, LABEL=HASH, VALUE(REQUIRED)
+    QUALIFIER PASSWORD, LABEL=PASSWORD
+    QUALIFIER FULL, LABEL=FULL
+    QUALIFIER FORCE, LABEL=FORCE
+    QUALIFIER SYSTEM, LABEL=SYSTEM
+    QUALIFIER GROUP, LABEL=GROUP
+    QUALIFIER TRACE, LABEL=TRACE, NEGATABLE
+    QUALIFIER CACHE, LABEL=CACHE, VALUE(REQUIRED)
+    QUALIFIER DCACHE, LABEL=DCACHE, VALUE(REQUIRED)
+
+DEFINE TYPE SMBCTL_COMMANDS
+    KEYWORD ADD
+    KEYWORD SET
+    KEYWORD SHOW
+    KEYWORD REMOVE
+    KEYWORD MOUNT
+    KEYWORD HELP
+
+DEFINE TYPE SMBCTL_EA_POLICY
+    KEYWORD IGNORE
+    KEYWORD STRICT

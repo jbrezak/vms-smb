@@ -1,0 +1,418 @@
+        .TITLE  SMBMOUNT - mount image for SMBACP on SMA0: (SMBPROBE, docs/smb-acp.md E3)
+        .IDENT  \X01-000\
+
+;++
+; SMBMOUNT -- mounts a new unit of the SMB client file system: assigns the TEMPLATE unit SMA0: (the system clones SMA1:, SMA2:, ...) and mounts the clone. Needs CMKRNL (install it with INSTALL ADD /PRIVILEGED=CMKRNL or run it as SYSTEM). The sequence is the
+; one measured on DEC's NFS client and proven on V7.3 with the DECUS ZF example (docs/smb-acp.md):
+;
+;   1. assign a channel to SMA0: and get the UCB; set UCB$V_MOUNTING (refuse a unit that is mounted or being dismounted);
+;   2. allocate and ZERO a VCB (V7.3 structures are longer than the ones in the 1988 example); VCB$W_TRANS = 1;
+;   3. find or build an AQB (type F11V2, our class, status CREATING); the AQB is zero-filled too;
+;   4. $CREPRC the ACP image hibernating, put its IPID in the AQB, link the AQB into the system list, $WAKE the ACP;
+;   5. wait (30 half seconds) until the ACP has cleared CREATING;
+;   6. $QIO IO$_MOUNT to the unit (the ACP sets DEV$M_MNT) and wait for UCB$V_MOUNTING to clear.
+; Any failure undoes what was done. All of it runs in kernel mode in one CMKRNL call, as in the ZF example (the $QIO works there; it is
+; kernel-mode $QIO *inside the ACP* that must be avoided).
+;--
+
+        .LIBRARY \SYS$LIBRARY:LIB\
+
+;       Word-displacement versions of the conditional branches (the byte forms are too short for the error exits); the same as SMBMAC.MAR.
+        .MACRO  BLBC_W  SRC, DST, ?L1
+        BLBS    SRC, L1
+        BRW     DST
+L1:
+        .ENDM   BLBC_W
+
+        .MACRO  BNEQ_W  DST, ?L1
+        BEQL    L1
+        BRW     DST
+L1:
+        .ENDM   BNEQ_W
+
+        .MACRO  BBS_W   POS, BASE, DST, ?L1
+        BBC     POS, BASE, L1
+        BRW     DST
+L1:
+        .ENDM   BBS_W
+
+        .MACRO  BBC_W   POS, BASE, DST, ?L1
+        BBS     POS, BASE, L1
+        BRW     DST
+L1:
+        .ENDM   BBC_W
+
+        .MACRO  BBSSI_W POS, BASE, DST, ?L1, ?L2        ; sets the bit (interlocked) and goes to DST when it was already set
+        BBSSI   POS, BASE, L1
+        BRB     L2
+L1:     BRW     DST
+L2:
+        .ENDM   BBSSI_W
+
+        $AQBDEF
+        $CCBDEF
+        $DEVDEF
+        $DSCDEF
+        $DYNDEF
+        $IODEF
+        $IPLDEF
+        $MTLDEF
+        $ORBDEF
+        $PCBDEF
+        $PQLDEF
+        $PRCDEF
+        $PSLDEF
+        $SSDEF
+        $UCBDEF
+        $VCBDEF
+
+ACP_K_WAITTIM = 60                      ; half seconds to wait for the ACP to clear CREATING
+EF_K_TIMER = 1
+EF_K_MNTQIO = 2
+EF_M_TMRORMNT = <1@EF_K_TIMER> ! <1@EF_K_MNTQIO>
+
+SM_K_ACPTYPE = AQB$K_F11V2
+SM_K_ACPCLASS = 229
+
+        .PSECT  READONLY_DATA, NOEXE, PIC, LONG, SHR, NOWRT
+
+UIC:            .WORD   ^O01, ^O01              ; the ACP runs as [1,1] (all privileges)
+THIRTY_SEC:     .LONG   -10*1000*1000*30, -1
+HALF_SEC:       .LONG   -10*1000*500, -1
+PLIST:          .LONG   -1, -1                  ; every privilege
+
+QLIST:          .BYTE   PQL$_ASTLM
+                .LONG   40
+                .BYTE   PQL$_BIOLM
+                .LONG   20
+                .BYTE   PQL$_BYTLM
+                .LONG   65536
+                .BYTE   PQL$_CPULM
+                .LONG   0
+                .BYTE   PQL$_DIOLM
+                .LONG   20
+                .BYTE   PQL$_ENQLM
+                .LONG   128
+                .BYTE   PQL$_FILLM
+                .LONG   40
+                .BYTE   PQL$_PGFLQUOTA
+                .LONG   8000
+                .BYTE   PQL$_PRCLM
+                .LONG   4
+                .BYTE   PQL$_TQELM
+                .LONG   20
+                .BYTE   PQL$_WSDEFAULT
+                .LONG   512
+                .BYTE   PQL$_WSQUOTA
+                .LONG   512
+                .BYTE   PQL$_WSEXTENT
+                .LONG   2000
+                .BYTE   PQL$_LISTEND
+
+        .PSECT  LOCAL_DATA, NOEXE, PIC, LONG
+
+SAVED_ERR:      .LONG   0
+UNDO_FLAGS:     .LONG   0
+        _VIELD  UNDO, 0, <-
+                <DASSGN,,M>,-
+                <DEALAQB,,M>,-
+                <DEALVCB,,M>,-
+                <STOPACP,,M>,-
+                <CNCLMNT,,M>,-
+                <UNALLOC,,M>>
+EPID:           .BLKL   1
+IPID:           .BLKL   1
+UCB_ADDR:       .BLKL   1
+VCB_ADDR:       .BLKL   1
+AQB_ADDR:       .BLKL   1
+SM_CHN:         .BLKW   1
+
+IMAGE:          .ASCID  /SMBC$ACP/                      ; the system logical name SMBC_STARTUP.COM defines: SYS$SYSDEVICE:[TCPIP$SMB]SMBACP.EXE
+SM_DVC:         .ASCID  /SMA0/                          ; the TEMPLATE unit: $ASSIGN of it makes the unit to mount (SMA1:, SMA2:, ...)
+FAO_PRC:        .ASCID  /SMA!ULACP/
+FAO_LAB:        .ASCID  /SMA!UL/
+PRCBUF:         .BLKB   16
+PRCNAM:         .WORD   16                              ; descriptor of PRCBUF (length reset to the FAO result)
+                .BYTE   DSC$K_DTYPE_T, DSC$K_CLASS_S
+                .ADDRESS PRCBUF
+LABBUF:         .BLKB   12
+LABDSC:         .WORD   12
+                .BYTE   DSC$K_DTYPE_T, DSC$K_CLASS_S
+                .ADDRESS LABBUF
+OUTLEN:         .BLKW   1
+UNIT_NO:        .BLKL   1
+PRIVATE:        .BLKL   1                               ; 1 = a private mount (allocated to the caller, job mount list), 0 = a system mount
+VOLLABEL        = LABBUF                                ; 12 bytes, blank padded: the volume LOCK name (SMAn: unique per mount)
+VNAME:          .BLKB   12                              ; the volume name: the caller's label (server/share), else SMAn
+CODE_LOCK_RANGE:                                        ; the code that raises IPL, locked in the working set before the kernel call: this is a
+                .ADDRESS BEGIN, CODE_LOCK_END           ; pageable user image, and a page fault above IPL 2 is a fatal PGFIPLHI bugcheck
+
+        .PSECT  CODE, SHR, NOWRT, PIC, LONG
+
+        .GLOBL  SMB_MOUNT
+
+;       SMB_MOUNT(unit_out, label12, private): assign the template SMA0: (a new unit is cloned), mount the clone, store its unit number (SMAn:) in the longword
+;       at unit_out (optional); label12 (optional, 12 bytes blank padded) becomes the volume label. Returns a status. Needs CMKRNL.
+;       private (optional, a value; 0 or absent = a system mount, the old behaviour): the clone is allocated IMPLICITLY to the calling process (UCB$L_PID and UCB$B_AMOD = executive,
+;       no DEV$M_ALL, no extra reference: docs/smb-acp.md section 9; plus the ORB owner = the caller's UIC), the volume is not a system volume, and its mount list entry goes on the JOB's list
+;       (PCB$L_JIB -> JIB$L_MTLFL), not on IOC$GQ_MOUNTLST: the end of the job dismounts it (docs/smb-acp.md section 9). Called by SMBCTL MOUNT (src/ctl/smbctl_acp.c) and by the standalone image.
+
+        .ENTRY  SMB_MOUNT, ^M<>
+        $LKWSET_S INADR=CODE_LOCK_RANGE
+        BLBC    R0, 5$                          ; no room in the working set: no mount rather than a crash
+        $CMKRNL_S B^BEGIN, (AP)
+5$:     RET
+
+        .ENTRY  BEGIN, ^M<R2,R3,R4,R5,R6,R7>
+
+        $ASSIGN_S DEVNAM=SM_DVC, CHAN=SM_CHN, ACMODE=#PSL$C_USER
+        BLBS    R0, 10$
+        RET
+10$:    BISL2   #UNDO_M_DASSGN, UNDO_FLAGS
+        MOVZWL  SM_CHN, R0
+        JSB     G^IOC$VERIFYCHAN                ; CCB in R1 (R0-R3 destroyed)
+        BLBC_W  R0, ERR_EXIT
+        MOVL    CCB$L_UCB(R1), R5
+        MOVL    R5, UCB_ADDR
+        MOVZWL  UCB$W_UNIT(R5), UNIT_NO                 ; the clone's unit number
+        MOVC5   #0, (SP), #^A/ /, #12, LABBUF           ; (destroys R0-R5)
+        MOVL    UCB_ADDR, R5
+        $FAO_S  CTRSTR=FAO_PRC, OUTLEN=OUTLEN, OUTBUF=PRCNAM, P1=UNIT_NO
+        MOVW    OUTLEN, PRCNAM                          ; the process name SMAnACP
+        $FAO_S  CTRSTR=FAO_LAB, OUTLEN=OUTLEN, OUTBUF=LABDSC, P1=UNIT_NO     ; the volume name SMAn (blank padded to 12)
+        MOVQ    LABBUF, VNAME                           ; default volume name SMAn ...
+        MOVL    LABBUF+8, VNAME+8
+        CMPL    (AP), #2
+        BLSSU   8$
+        MOVL    8(AP), R0                               ; ... or the caller's 12-byte label (second argument)
+        BEQL    8$
+        MOVQ    (R0), VNAME
+        MOVL    8(R0), VNAME+8
+8$:     MOVL    #SS$_DEVMOUNT, R0
+        BBSSI_W #UCB$V_MOUNTING, UCB$L_STS(R5), ERR_EXIT
+        BITL    #DEV$M_MNT!DEV$M_DMT, UCB$L_DEVCHAR(R5)
+        BNEQ_W  ERR_EXIT
+
+        CLRL    PRIVATE
+        CMPL    (AP), #3
+        BLSSU   71$
+        MOVL    12(AP), PRIVATE
+71$:    TSTL    PRIVATE
+        BEQL    74$
+
+;       a private mount: allocate the clone to this process (VMS Internals 21.4.1, EXE$ALLOC step 6) under the I/O database mutex; executive mode, so the image's rundown does not free it
+;       (measured, docs/smb-acp.md section 9); the end of the job does
+
+        CALLS   #0, LOCK_IODB
+        MOVL    UCB_ADDR, R5
+        MOVL    G^CTL$GL_PCB, R4
+        TSTL    UCB$L_PID(R5)
+        BNEQ    72$                             ; somebody owns the unit already
+        SETIPL  #IPL$_IOLOCK8, ENVIRON=UNIPROCESSOR
+        MOVL    PCB$L_PID(R4), UCB$L_PID(R5)    ; an IMPLICIT allocation, as the stock private MOUNT makes it: the owner PID, no DEV$M_ALL (so $DALLOC cannot take the unit away from the
+        MOVB    #PSL$C_EXEC, UCB$B_AMOD(R5)     ; mounted volume) and no reference of its own: the mounted volume's reference (below) is the one the dismount drops
+        MOVL    UCB$L_ORB(R5), R1
+        MOVL    PCB$L_UIC(R4), ORB$L_OWNER(R1)  ; the owner of the clone's own ORB (EXE$ASSIGN copied it)
+        SETIPL  #IPL$_ASTDEL, ENVIRON=UNIPROCESSOR
+        BISL2   #UNDO_M_UNALLOC, UNDO_FLAGS
+        CALLS   #0, UNLOCK_IODB
+        BRB     74$
+72$:    CALLS   #0, UNLOCK_IODB
+        MOVZWL  #SS$_DEVALLOC, R0
+        BRW     ERR_EXIT
+
+;       the VCB: zero the whole pool block, then set size and type (EXE$DEANONPAGED reads them)
+
+74$:
+
+        MOVZBL  #VCB$C_LENGTH, R1
+        JSB     G^EXE$ALONONPAGED               ; R1 = allocated size, R2 = address
+        BLBC_W  R0, ERR_EXIT
+        MOVL    R2, R4
+        MOVL    R4, VCB_ADDR
+        MOVL    R1, R7                          ; allocated size
+        BISL2   #UNDO_M_DEALVCB, UNDO_FLAGS
+        MOVC5   #0, (R4), #0, R7, (R4)          ; zero it (destroys R0-R5)
+        MOVL    UCB_ADDR, R5
+        MOVL    VCB_ADDR, R4
+        MOVB    #DYN$C_VCB, VCB$B_TYPE(R4)
+        MOVW    R7, VCB$W_SIZE(R4)
+        MOVW    #1, VCB$W_TRANS(R4)             ; the initial transaction count is 1, not 0
+        MOVL    R4, VCB$L_FCBFL(R4)             ; the FCB queue head is an EMPTY QUEUE (both links point to the head), not zeros:
+        MOVL    R4, VCB$L_FCBBL(R4)             ; the stock DISMOUNT walks it and crashed on a null link (2026-11-24, SSRVEXCEPT)
+        MOVL    R4, UCB$L_VCB(R5)
+
+;       what the stock DISMOUNT looks at (DEC's NFS client sets the same: volume name and lock name, system mount, mount count 1,
+;       relative volume 0, RVT = the unit's own UCB, cluster/extend/max files, mount time; docs/smb-acp.md)
+
+        TSTL    PRIVATE
+        BNEQ    75$                             ; a private volume is neither SYSTEM nor GROUP
+        MOVB    #VCB$M_SYSTEM, VCB$B_STATUS(R4)
+75$:
+        MOVW    #1, VCB$W_MCOUNT(R4)
+        MOVL    R5, VCB$L_RVT(R4)
+        MOVW    #16, VCB$W_CLUSTER(R4)
+        MOVW    #16, VCB$W_EXTEND(R4)
+        MOVL    #1000000, VCB$L_MAXFILES(R4)
+        MOVQ    VNAME, VCB$T_VOLNAME(R4)
+        MOVL    VNAME+8, VCB$T_VOLNAME+8(R4)
+        MOVQ    VOLLABEL, VCB$T_VOLCKNAM(R4)
+        MOVL    VOLLABEL+8, VCB$T_VOLCKNAM+8(R4)
+        PUSHAB  VCB$Q_MOUNTTIME(R4)
+        CALLS   #1, G^SYS$GETTIM
+        MOVL    VCB$Q_MOUNTTIME(R4), VCB$L_SERIALNUM(R4)        ; a different volume serial number for every mount (RMS's directory cache)
+
+;       an existing AQB of our type and class?
+
+        CALLS   #0, LOCK_IODB
+        MOVAL   G^IOC$GL_AQBLIST, R2
+AQB_SRCH:
+        MOVL    (R2), R2
+        BEQL    AQB_NOT_FOUND
+        CMPB    #SM_K_ACPTYPE, AQB$B_ACPTYPE(R2)
+        BNEQ    AQB_SRCH
+        CMPB    #SM_K_ACPCLASS, AQB$B_CLASS(R2)
+        BNEQ    AQB_SRCH
+        BBS     #AQB$V_UNIQUE, AQB$B_STATUS(R2), AQB_SRCH
+        MOVL    R2, AQB_ADDR
+        INCB    AQB$B_MNTCNT(R2)
+        INCL    AQB$L_MOUNT_COUNT(R2)
+        MOVL    VCB_ADDR, R4
+        MOVL    R2, VCB$L_AQB(R4)
+        CALLS   #0, UNLOCK_IODB
+        BRW     DO_MOUNT_QIO
+
+AQB_NOT_FOUND:
+        CALLS   #0, UNLOCK_IODB
+        MOVZBL  #AQB$C_LENGTH, R1
+        JSB     G^EXE$ALONONPAGED
+        BLBC_W  R0, ERR_EXIT
+        MOVL    R2, R6
+        MOVL    R2, AQB_ADDR
+        MOVL    R1, R7
+        BISL2   #UNDO_M_DEALAQB, UNDO_FLAGS
+        MOVC5   #0, (R6), #0, R7, (R6)
+        MOVL    UCB_ADDR, R5
+        MOVW    R7, AQB$W_SIZE(R6)
+        MOVB    #DYN$C_AQB, AQB$B_TYPE(R6)
+        MOVB    #1, AQB$B_MNTCNT(R6)
+        MOVL    #1, AQB$L_MOUNT_COUNT(R6)
+        MOVB    #SM_K_ACPTYPE, AQB$B_ACPTYPE(R6)
+        MOVB    #SM_K_ACPCLASS, AQB$B_CLASS(R6)
+        MOVB    #AQB$M_CREATING!AQB$M_UNIQUE, AQB$B_STATUS(R6)    ; UNIQUE: one ACP process per mount (the search above skips it); a second mount makes its own
+        MOVL    VCB_ADDR, R4
+        MOVL    R6, VCB$L_AQB(R4)
+
+        $CREPRC_S PIDADR=EPID, IMAGE=IMAGE, PRVADR=PLIST, QUOTA=QLIST, PRCNAM=PRCNAM, -
+                BASPRI=#4, UIC=UIC, STSFLG=#PRC$M_HIBER
+        BLBC_W  R0, ERR_EXIT
+        BISL2   #UNDO_M_STOPACP, UNDO_FLAGS
+
+;       the ACP is hibernating until its AQB is in the system list
+
+        MOVL    EPID, R0
+        JSB     G^EXE$EPID_TO_IPID
+        MOVL    R0, IPID
+        MOVL    AQB_ADDR, R6
+        MOVL    IPID, AQB$L_ACPPID(R6)
+        CALLS   #0, LOCK_IODB
+        MOVAB   G^IOC$GL_AQBLIST, R1
+        MOVL    (R1), AQB$L_LINK(R6)
+        MOVL    R6, (R1)
+        CALLS   #0, UNLOCK_IODB
+
+        $WAKE_S PIDADR=EPID
+        MOVL    #ACP_K_WAITTIM, R3
+WAIT_FOR_ACP:
+        $SETIMR_S EFN=#EF_K_TIMER, DAYTIM=HALF_SEC
+        $WAITFR_S EFN=#EF_K_TIMER
+        MOVL    AQB_ADDR, R6
+        BBC     #AQB$V_CREATING, AQB$B_STATUS(R6), DO_MOUNT_QIO
+        SOBGTR  R3, WAIT_FOR_ACP
+        MOVZWL  #SS$_TIMEOUT, R0
+        BRW     ERR_EXIT                        ; the ACP never reported in
+
+DO_MOUNT_QIO:
+        $QIO_S  EFN=#EF_K_MNTQIO, CHAN=SM_CHN, FUNC=#IO$_MOUNT
+        BLBC_W  R0, ERR_EXIT
+        BISL2   #UNDO_M_CNCLMNT, UNDO_FLAGS
+        $SETIMR_S EFN=#EF_K_TIMER, DAYTIM=THIRTY_SEC
+        $WFLOR_S EFN=#EF_K_TIMER, MASK=#EF_M_TMRORMNT
+        MOVL    UCB_ADDR, R5
+        MOVZWL  #SS$_TIMEOUT, R0
+        BBS_W   #UCB$V_MOUNTING, UCB$W_STS(R5), ERR_EXIT
+        BBC_W   #DEV$V_MNT, UCB$L_DEVCHAR(R5), ERR_EXIT
+
+;       the mount list entry (MTL): the stock DISMOUNT finds the volume by searching IOC$GQ_MOUNTLST (system mounts) for an entry whose
+;       MTL$L_UCB is the unit, and answers DEVNOTMOUNT without one (docs/smb-acp.md). IOC$DISMOUNT takes it from there: it
+;       decrements the volume's mount count, sets DEV$M_DMT, sends the dismount QIO to the ACP, deletes the logical-name blocks if any and
+;       frees the entry. A failure here is not fatal for the mount (SMBDISMOUNT still works).
+
+        MOVZBL  #MTL$C_LENGTH, R1
+        JSB     G^EXE$ALOPAGED                  ; R0 status, R1 size, R2 address
+        BLBC    R0, 90$
+        MOVL    R2, R6
+        MOVL    R1, R7
+        MOVC5   #0, (R6), #0, R7, (R6)          ; zero it (destroys R0-R5)
+        MOVW    R7, MTL$W_SIZE(R6)
+        MOVB    #DYN$C_MTL, MTL$B_TYPE(R6)
+        MOVL    UCB_ADDR, R5
+        MOVL    R5, MTL$L_UCB(R6)
+        MOVL    G^CTL$GL_PCB, R0
+        MOVL    PCB$L_UIC(R0), MTL$L_UIC(R6)
+        CALLS   #0, LOCK_IODB                   ; the mount lists are guarded by this mutex alone: their entries are PAGED pool, so IPL stays at ASTDEL
+        TSTL    PRIVATE
+        BNEQ    76$
+        MOVAL   G^IOC$GQ_MOUNTLST, R0
+        INSQUE  (R6), @4(R0)                    ; at the tail
+        BRB     78$
+76$:    MOVL    G^CTL$GL_PCB, R0                ; private: the job's list, JIB$L_MTLFL/MTLBL (File System Internals 3.4.1.3.1); an unused head may be zero
+        MOVL    PCB$L_JIB(R0), R0
+        TSTL    (R0)
+        BNEQ    77$
+        MOVL    R0, (R0)
+        MOVL    R0, 4(R0)
+77$:    INSQUE  (R6), @4(R0)
+78$:
+        CALLS   #0, UNLOCK_IODB
+90$:    MOVL    UCB_ADDR, R5
+        BBC     #UCB$V_DELETEUCB, UCB$L_STS(R5), 95$    ; a cloned unit goes away when its reference count reaches zero: the mounted volume holds one
+        INCW    UCB$W_REFC(R5)                          ; (dropped by the ACP when the volume is released at dismount)
+95$:    MOVL    4(AP), R0                               ; the caller's unit cell, if any
+        BEQL    96$
+        MOVL    UNIT_NO, (R0)
+96$:    $DASSGN_S CHAN=SM_CHN
+        MOVZWL  #SS$_NORMAL, R0
+        RET
+
+ERR_EXIT:
+        MOVL    R0, SAVED_ERR
+        BBCC    #UNDO_V_CNCLMNT, UNDO_FLAGS, 10$
+        $CANCEL_S CHAN=SM_CHN
+10$:    BBCC    #UNDO_V_STOPACP, UNDO_FLAGS, 20$
+        $DELPRC_S PIDADR=EPID
+        CALLS   #0, LOCK_IODB
+        PUSHL   AQB_ADDR
+        CALLS   #1, UNLINK_AQB
+        CALLS   #0, UNLOCK_IODB
+20$:    BBCC    #UNDO_V_DEALAQB, UNDO_FLAGS, 30$
+        MOVL    VCB_ADDR, R4
+        CLRL    VCB$L_AQB(R4)
+        MOVL    AQB_ADDR, R0
+        JSB     G^EXE$DEANONPAGED
+30$:    BBCC    #UNDO_V_DEALVCB, UNDO_FLAGS, 40$
+        MOVL    UCB_ADDR, R5
+        BICL    #UCB$M_MOUNTING, UCB$W_STS(R5)
+        CLRL    UCB$L_VCB(R5)
+        MOVL    VCB_ADDR, R0
+        JSB     G^EXE$DEANONPAGED
+38$:    BBCC    #UNDO_V_UNALLOC, UNDO_FLAGS, 40$
+        MOVL    UCB_ADDR, R5
+        CLRL    UCB$L_PID(R5)                           ; undo the allocation of a private mount that failed
+40$:    BBCC    #UNDO_V_DASSGN, UNDO_FLAGS, 50$
+        $DASSGN_S CHAN=SM_CHN
+50$:    MOVL    SAVED_ERR, R0
+        RET
+CODE_LOCK_END:
+
+        .END

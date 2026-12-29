@@ -1,0 +1,198 @@
+SMB file sharing for OpenVMS VAX -- install notes
+=================================================
+
+What this kit is
+----------------
+SMB 2.0.2 file sharing for OpenVMS VAX 7.3, in both directions, over the
+installed TCP/IP Services, delivered as one PCSI kit (version V1.0-3):
+
+  * server   SMBD.EXE, installed as a TCP/IP Services service (port 445):
+             Windows, macOS and other clients use VMS directories as shares
+  * client   SMBACP.EXE + SMBDRIVER.EXE: a share on another server is
+             mounted as a VMS disk (SMA1:, SMA2:, ...)
+  * command  SMBCTL.EXE in the system command table: the DCL command that
+             manages both (HELP SMBCTL), with its definition and online
+             help (SYS$HELP:SMBHELP.HLB)
+
+Install (as SYSTEM, or any account with SYSPRV, CMKRNL, OPER, SYSNAM,
+CMEXEC, LOG_IO and PHY_IO; TCP/IP Services must be running):
+
+  $ PRODUCT INSTALL SMB /SOURCE=<where the kit is>
+
+The install procedure creates the service account, the directories, the
+entropy seed, the share and user registries (if not present), the SMBD
+service on port 445, the SMBCTL verb and help, the startup procedures and
+the SYSTARTUP_VMS.COM block, and runs an in-process check.  It is safe to
+run again: an existing USERS.DAT, SHARES.DAT, SEED.HEX and account are
+kept, and the service record is replaced.
+
+What is installed where
+-----------------------
+  [SMB$ROOT]  (SYS$COMMON:[VMS$COMMON.SMB$ROOT])
+      the kit files: images, procedures, CLD, help source, these notes,
+      LICENSE.TXT
+  SYS$COMMON:[SYSLIB]DCLTABLES.EXE
+      the SMBCTL verb (the pre-kit table is kept as
+      DCLTABLES.EXE_PRE_SMBCTL, made once by SMBCTL_DCLTABLES.COM)
+  SYS$HELP:SMBHELP.HLB
+      the SMBCTL online help, registered as an auxiliary help library
+      (HLP$LIBRARY_n; HELPLIB.HLB is not touched; the registration is
+      repeated at every boot)
+  SYS$SYSDEVICE:[TCPIP$SMB]
+      the service home: SMBD.EXE, SMBCTL.EXE, SMBACP.EXE, SMBDRIVER.EXE,
+      SMBCTL.CLD, the run and startup procedures (SMBD_AUX_RUN.COM,
+      SMBD_LOGICALS.COM, SMBD_LOGIN.COM, SMBC_STARTUP.COM,
+      SMBCTL_DCLTABLES.COM, SMB_HELP_INSTALL.COM, SMA_DISMOUNT_ALL.COM,
+      SMB_SEED.COM),
+      USERS.DAT, SHARES.DAT, SEED.HEX.  The home is owned by the
+      installer; the service account reads it through an ACL and cannot
+      rewrite its own image or procedure.
+      [.LOG]  SMBD.LOG and SMBD.ERR, a new version per connection
+              (SMBD_AUX_RUN.COM purges, keeping 9)
+  SYS$MANAGER:SMBC_CLIENTID.DAT
+      the client UUID (made on the first start; the servers keep state
+      per GUID, so it stays the same across re-installs)
+  SYS$MANAGER:SYSTARTUP_VMS.COM
+      the SMB block (marker-delimited: BEGIN/END SMB): the server
+      logicals and the client file system at every boot.  The old file is
+      kept as SYSTARTUP_VMS.COM_BEFORE_SMB.
+
+The service account TCPIP$SMB (UIC [3655,7]) has no interactive, batch or
+remote login (RESTRICTED, LOCKPWD, LGICMD NL:).  IMPERSONATE is a default
+privilege and SYSPRV is authorized but not default: the mapped VMS user's
+$PERSONA_CREATE reads the authorization file and fails without it, and the
+server switches SYSPRV on only around that call (a default SYSPRV would
+give every connection mapped to "-" system-wide file access).  Its
+password is generated on target and wiped; the account never logs in.
+ENQLM is raised to 2000 for the byte-range lock bridges.
+
+After the install
+-----------------
+  1. Add the users the clients log on as:
+
+         $ SMBCTL ADD USER alice /VMS_USER=ALICE     (password asked twice)
+         $ SMBCTL ADD USER guest /NOVMS_USER         (acts as the account)
+
+     The password is never a command line: it is prompted for, or imported
+     as an NT hash with /HASH=<hex32>.  Every mapped VMS user needs read
+     access to the whole path of their share roots.
+  2. Add the shares:
+
+         $ SMBCTL ADD SHARE data DUA0:[DATA] /COMMENT="Project data" /WRITE
+
+     At most 8 shares; the root must be an existing directory.  A share
+     whose root only one user may read is fine: the server acts as the
+     mapped user, and that user's own protection decides.
+  3. From a client:  \\vms-host\share  (Windows net use, macOS,
+     Samba).  With no user or share defined the server refuses
+     connections until one is added -- by design.
+  4. To mount a share from another server here:
+
+         $ SMBCTL MOUNT \\server\share user "password"
+
+     The unit appears as SMA1:, SMA2:, ...;  DISMOUNT SMAn:  to unmount,
+     or @SYS$SYSDEVICE:[TCPIP$SMB]SMA_DISMOUNT_ALL for all of them.  The
+     mount needs CMKRNL (SMBCTL is installed with it, and with READALL to
+     read the seed file).
+
+The seed and entropy
+--------------------
+VMS has no random device.  smbd refuses every connection without a seed
+of at least 64 hex digits (SEED.HEX, named by SMBD_ENTROPY_SOURCE).  With
+nothing supplied the installer makes a BOOTSTRAP seed from clock samples
+and warns (%SMB-W-WEAKSEED): on an emulated machine it is only as
+unpredictable as the host's scheduling.  The runtime randomness also
+mixes in VMS process and clock state at every connection (I/O counters,
+CPU time, page faults of up to 128 processes, the system clock), but the
+seed is what provides the unpredictability.  For anything that matters,
+supply the seed:
+
+  1. On a machine you trust, with /dev/urandom (not the VAX):
+
+       umask 077
+       head -c 48 /dev/urandom | od -An -vtx1 | tr -d ' \n' > SEED.TXT
+       echo >> SEED.TXT
+
+  2. Move SEED.TXT to the VAX over an encrypted or physically controlled
+     channel (not telnet, FTP or an unencrypted share).
+
+  3. Name it before the install (or on an installed system run
+     @SYS$SYSDEVICE:[TCPIP$SMB]SMB_SEED SYS$LOGIN:SEED.TXT):
+
+       $ DEFINE/SYSTEM SMB$SEED_FILE SYS$LOGIN:SEED.TXT
+       $ PRODUCT INSTALL SMB /SOURCE=<where the kit is>
+
+     (PRODUCT does not pass process logicals on, so the name is in the
+     system table; the installer deassigns it after use.)
+
+  4. Erase your other copies (the machine that made it, the transfer
+     medium).  The installer erases every version of the file on the VAX.
+
+The seed is used up.  SMB_SEED makes SEED.HEX a fixed 129-byte Stream_LF
+file, purges every older version with /ERASE, sets erase-on-delete,
+protects it (system and owner) and gives the service account READ+WRITE
+through an ACE.  After seeding its generator on each connection the
+server draws a new 64-byte seed from it and overwrites SEED.HEX in
+place: no new version, so the seed you supplied does not survive the
+first connection and no version of the file holds an earlier one.
+(SMBD_SEED_KEEP, defined in SMBD_AUX_RUN.COM, turns this off.)  If the
+file cannot be overwritten SMBD.LOG says "the seed file was not replaced
+after use"; @SMB_SEED SYS$SYSDEVICE:[TCPIP$SMB]SEED.HEX repairs it.
+Check:  DIRECTORY SYS$SYSDEVICE:[TCPIP$SMB]SEED.HEX;*  lists one version.
+Do not back SEED.HEX up: a restored file is a seed that has been used.
+An existing seed is kept by a rerun of the install (an older one is
+converted to the new form).
+
+Operating the server
+--------------------
+  Update the image    reinstall this kit (or a newer one).  Every
+                      connection starts a fresh process from the home
+                      image, so an upgrade needs no restart and
+                      established sessions are undisturbed.  The client
+                      images and the driver are replaced by the startup
+                      procedure; a driver already loaded is reloaded by
+                      the next boot.
+  Roll back           PRODUCT REMOVE, or copy a previous SMBD.EXE over
+                      [TCPIP$SMB]SMBD.EXE
+  Rerun the install   keeps USERS.DAT, SHARES.DAT, SEED.HEX and the
+                      account
+  Remove the service  PRODUCT REMOVE SMB: the units are dismounted, the
+                      service, verb, help, boot block and client file
+                      system go; the account, its home (images,
+                      procedures, registries, seed), the log directory
+                      and the client UUID file stay (AUTHORIZE REMOVE
+                      TCPIP$SMB to finish by hand).  The loaded
+                      SMBDRIVER cannot be unloaded on V7.3; with no
+                      units it is inert until the next reboot.
+  Logs                [TCPIP$SMB.LOG]SMBD.LOG and SMBD.ERR: a new
+                      version per connection, opened shared for reading
+                      (readable while a connection is open); the run
+                      procedure purges, keeping 9 of each.
+  Connection limit    the service's /LIMIT (the kit sets 8); dead
+                      connections end after about two minutes (TCP
+                      keepalive), so a vanished client frees its slot.
+  Signing             SMB2 signing is negotiated: a session is signed
+                      when the client asks (Windows does); clients that
+                      do not sign work unsigned.  To refuse every
+                      unsigned session, uncomment the SMBD_SIGNING line
+                      in SMBD_AUX_RUN.COM.
+  Verbose logging     uncomment the SMBD_VERBOSE line in
+                      SMBD_AUX_RUN.COM for a line per request.
+
+Settings (the run procedure SMBD_AUX_RUN.COM defines per connection; the
+startup procedures define the system logicals):
+
+  SMBD$SHARES, SMBD$USERS     the registries SMBCTL edits
+  SMBC$SMBCTL                 the image the SMBCTL verb runs
+  SMBC$ACP, SMBC$CLIENTID     the client ACP image, the UUID file
+  SMBD_LOGDIR                 the log directory
+  SMBD_SIGNING, SMBD_VERBOSE  see above (commented in the run procedure)
+
+Licence
+-------
+See LICENSE.TXT in this directory: BSD 2-Clause.  The server's wire and
+crypto code started from the 2.11BSD smbd reference (davepl/pdpsrc),
+whose author has agreed to license it under 2BSD (2-clause BSD; the
+licence file is pending upstream); the
+repository README and docs/smbd.md section 8 record the provenance.  The kit
+distributes binaries and procedures, not the reference tree.

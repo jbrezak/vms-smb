@@ -1,0 +1,347 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "smbcore",
+      "type": "olb",
+      "remoteRoot": "[.SRC]",
+      "sources": [
+        "src/crypto/md4.c",
+        "src/crypto/md5.c",
+        "src/crypto/sha256.c",
+        "src/crypto/hash.c",
+        "src/crypto/hmac.c",
+        "src/crypto/cteq.c",
+        "src/crypto/rc4.c",
+        "src/crypto/aes128.c",
+        "src/crypto/cmac.c",
+        "src/crypto/smb3key.c",
+        "src/lib/wire.c"
+      ],
+      "includeFiles": [
+        "src/lib/smbcore.h",
+        "src/crypto/crypto.h"
+      ]
+    },
+    {
+      "name": "smbc",
+      "type": "olb",
+      "remoteRoot": "[.SRC]",
+      "dependsOn": [
+        "smbcore"
+      ],
+      "sources": [
+        "src/lib/client/smbc.c",
+        "src/lib/client/smbc_auth.c"
+      ],
+      "includeFiles": [
+        "src/lib/smbcore.h",
+        "src/lib/client/smbc.h",
+        "src/crypto/crypto.h"
+      ]
+    },
+    {
+      "name": "smbd",
+      "remoteRoot": "[.SRC]",
+      "dependsOn": [
+        "smbcore"
+      ],
+      "sources": [
+        "src/smbd/smbd.c",
+        "src/smbd/smb2.c",
+        "src/smbd/lockset.c",
+        "src/smbd/auth.c",
+        "src/lib/rng.c",
+        "src/lib/users.c",
+        "src/lib/names.c",
+        "src/smbd/view.c",
+        "src/smbd/wview.c",
+        "src/lib/txtrec.c",
+        "src/lib/odsea.c",
+        "src/lib/fsb_vms.c",
+        "src/lib/vmsdot.c",
+        "src/lib/shares.c",
+        "src/smbd/rpc.c",
+        "src/smbd/tsize.c"
+      ],
+      "includeFiles": [
+        "src/lib/smbcore.h",
+        "src/lib/fsb.h",
+        "src/lib/txtrec.h",
+        "src/lib/vmsdot.h",
+        "src/smbd/tsize.h",
+        "src/lib/lockrange.h",
+        "src/lib/lockrange.c",
+        "src/lib/fsb_lockvms.c",
+        "src/smbd/lockset.h",
+        "src/crypto/crypto.h",
+        "src/lib/odsea.h"
+      ]
+    },
+    {
+      "name": "smbctl",
+      "remoteRoot": "[.SRC]",
+      "dependsOn": [
+        "smbcore"
+      ],
+      "sources": [
+        "src/ctl/smbctl.c",
+        "src/lib/smctl.c",
+        "src/ctl/smbctl_acp.c",
+        "src/lib/users.c",
+        "src/lib/shares.c",
+        "src/lib/names.c",
+        "src/lib/fsb_vms.c",
+        "src/lib/vmsdot.c",
+        "src/ctl/smbmount.mar",
+        "src/lib/smbprocs.mar",
+        "src/lib/client/smbc.c",
+        "src/lib/client/smbc_auth.c",
+        "src/lib/client/smbc_srvsvc.c",
+        "src/lib/client/smbconn.c",
+        "src/lib/rng.c"
+      ],
+      "includeFiles": [
+        "src/lib/smbcore.h",
+        "src/lib/fsb.h",
+        "src/lib/vmsdot.h",
+        "src/lib/smctl.h",
+        "src/ctl/smbctl_acp.h",
+        "src/lib/client/smbc.h",
+        "src/lib/client/smbconn.h",
+        "src/crypto/crypto.h",
+        "src/lib/lockrange.h",
+        "src/lib/lockrange.c",
+        "src/lib/fsb_lockvms.c"
+      ],
+      "link": {
+        "qualifiers": [
+          "/NOTRACEBACK"
+        ],
+        "libraries": [
+          "SYS$SYSTEM:SYS.STB/SELECTIVE",
+          "SYS$SHARE:UCX$IPC_SHR/SHARE"
+        ]
+      },
+      "cc": {
+        "qualifiers": [
+          "/DEFINE=SC_BSD"
+        ]
+      }
+    },
+    {
+      "name": "smbmac",
+      "type": "mlb",
+      "remoteRoot": "[.PROBE]",
+      "sources": [
+        "src/acp/smbmac.mar"
+      ]
+    },
+    {
+      "name": "smbacp",
+      "remoteRoot": "[.PROBE]",
+      "dependsOn": [
+        "smbc",
+        "smbmac"
+      ],
+      "sources": [
+        "src/acp/smbacpc.c",
+        "src/acp/smbfs.c",
+        "src/acp/smbacp.mar",
+        "src/lib/smbprocs.mar",
+        "tools/klogk.mar",
+        "src/lib/client/smbconn.c",
+        "src/lib/rng.c",
+        "src/lib/txtrec.c",
+        "src/lib/odsea.c",
+        "src/lib/smctl.c"
+      ],
+      "cc": {
+        "qualifiers": [
+          "/INCLUDE_DIRECTORY=[-.SRC]"
+        ]
+      },
+      "macro": {
+        "libraries": [
+          "[]SMBMAC.MLB",
+          "SYS$LIBRARY:LIB.MLB"
+        ]
+      },
+      "link": {
+        "qualifiers": [
+          "/NOTRACEBACK",
+          "/MAP"
+        ],
+        "libraries": [
+          "SYS$SYSTEM:SYS.STB/SELECTIVE",
+          "SYS$SHARE:UCX$IPC_SHR/SHARE"
+        ]
+      },
+      "includeFiles": [
+        "src/acp/smacp.h",
+        "src/acp/smbfs.h",
+        "src/crypto/crypto.h",
+        "src/lib/client/smbc.h",
+        "src/lib/client/smbconn.h",
+        "src/lib/odsea.h",
+        "src/lib/smbcore.h",
+        "src/lib/smctl.h",
+        "src/lib/txtrec.h"
+      ]
+    },
+    {
+      "name": "smbdriver",
+      "remoteRoot": "[.PROBE]",
+      "dependsOn": [
+        "smbmac"
+      ],
+      "sources": [
+        "src/acp/smbdriver.mar"
+      ],
+      "macro": {
+        "libraries": [
+          "[]SMBMAC.MLB"
+        ]
+      },
+      "link": {
+        "qualifiers": [
+          "/NOTRACEBACK",
+          "/MAP"
+        ],
+        "libraries": [
+          "SYS$SYSTEM:SYS.STB/SELECTIVE",
+          "BASE=0"
+        ],
+        "ignoreWarnings": true
+      }
+    }
+  ],
+  "release": {
+    "product": "SMB",
+    "versionSource": "kit/SMB_PDF.TXT",
+    "bundles": [
+      {
+        "name": "smb-kit",
+        "format": "pcsi",
+        "product": "VAXEN VAXVMS SMB",
+        "pdf": "kit/SMB_PDF.TXT",
+        "kitInputs": [
+          "kit/SMB_PDF.TXT",
+          "kit/SMB_INSTALL.TXT",
+          "kit/LICENSE.TXT",
+          "kit/SMB$INSTALL.COM",
+          "kit/SMB$REMOVE.COM"
+        ],
+        "procedures": [
+          "tools/SMBD_AUX_RUN.COM",
+          "tools/SMB_HELP_INSTALL.COM",
+          "tools/SMBCTL_DCLTABLES.COM",
+          "tools/SMBC_STARTUP.COM",
+          "tools/SMA_DISMOUNT_ALL.COM",
+          "tools/SMB_SEED.COM",
+          "src/ctl/SMBCTL.CLD",
+          "src/ctl/SMBCTL.HLP"
+        ],
+        "images": [
+          {
+            "target": "smbd",
+            "as": "SMBD.EXE"
+          },
+          {
+            "target": "smbctl",
+            "as": "SMBCTL.EXE"
+          },
+          {
+            "target": "smbacp",
+            "as": "SMBACP.EXE"
+          },
+          {
+            "target": "smbdriver",
+            "as": "SMBDRIVER.EXE"
+          }
+        ]
+      }
+    ],
+    "scripts": [
+      {
+        "path": "tools/SMBC_STARTUP.COM",
+        "role": "startup"
+      },
+      {
+        "path": "tools/SMBD_AUX_RUN.COM",
+        "role": "startup"
+      },
+      {
+        "path": "tools/SMBCTL_DCLTABLES.COM",
+        "role": "install"
+      },
+      {
+        "path": "tools/SMB_HELP_INSTALL.COM",
+        "role": "install"
+      },
+      {
+        "path": "tools/SMA_DISMOUNT_ALL.COM",
+        "role": "shutdown"
+      },
+      {
+        "path": "tools/SMB_SEED.COM",
+        "role": "install"
+      },
+      {
+        "path": "kit/SMB$INSTALL.COM",
+        "role": "kit install"
+      },
+      {
+        "path": "kit/SMB$REMOVE.COM",
+        "role": "kit remove"
+      }
+    ],
+    "publish": {
+      "targets": [
+        "smbcore",
+        "smbc",
+        "smbmac",
+        "smbd",
+        "smbctl",
+        "smbacp",
+        "smbdriver"
+      ],
+      "bundles": [
+        "smb-kit"
+      ],
+      "docs": [
+        {
+          "path": "LICENSE",
+          "role": "license"
+        },
+        {
+          "path": "README.md",
+          "role": "readme"
+        },
+        {
+          "path": "SECURITY.md",
+          "role": "security"
+        },
+        {
+          "path": "docs/BUILDING.md",
+          "role": "build"
+        },
+        {
+          "path": "docs/smb-acp.md",
+          "role": "client file system"
+        },
+        {
+          "path": "docs/smbd.md",
+          "role": "server"
+        }
+      ],
+      "tools": [
+        "tools/mmsgen.py",
+        "tools/macicon/README.md",
+        "tools/macicon/mkmodelicon.sh",
+        "tools/macicon/render_iconset.swift",
+        "tools/macicon/vax-11-750.jpg"
+      ]
+    }
+  }
+}
