@@ -1,10 +1,6 @@
 # SMB for OpenVMS VAX
 
-> **Contains agentic created code. If this isn't for you, look elsewhere. Use at your own risk.**
->
-> Most of this project was written by an AI coding agent (Claude Code) and has not been independently audited. It makes no promise
-> that it is correct, secure or fit for any purpose. It has been tested on **OpenVMS VAX V7.3 with TCP/IP Services V5.1 only**,
-> on an emulated VAX, and only against **Microsoft Windows (10.0.17763 and 10.0.26300)** and **Samba** as peers. Read [SECURITY.md](SECURITY.md) before exposing it to anyone.
+**NOTICE: This project uses agentic-generated code. Use at your own risk. If this isn't for you, look somewhere else.**
 
 SMB file sharing for OpenVMS VAX 7.3, in both directions, over the installed TCP/IP Services:
 
@@ -151,6 +147,8 @@ tools.
 
 ## Limits
 
+- **Tested on:** OpenVMS VAX V7.3 with TCP/IP Services V5.1 only, on an emulated VAX, and only against Microsoft Windows (10.0.17763 and
+  10.0.26300) and Samba as peers. Nothing has been independently audited. Read [SECURITY.md](SECURITY.md) before exposing it to anyone.
 - **Server:** SMB 2.0.2 only; at most eight shares; no oplocks, leases, change notification, security descriptors or
   alternate data streams; a file can be truncated to zero but not shrunk otherwise.
 - **Locks:** byte-range locks apply between SMB clients, and for sequential files with fixed-length records (the default
